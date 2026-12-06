@@ -1,16 +1,17 @@
 //! One reconciliation round and the sidecar loop (Python `netportal/offboarding.py` and
 //! `__main__.cmd_offboard`, INVENTORY 8).
 //!
-//! A round: read the whole directory ([`crate::directory`]); refuse to act on a directory that
-//! names nobody ([`check_guards`]); hold back a mass removal ([`MassRemoval`]: at least 3, and
-//! more than half, of the people with active devices would lose them at once: nothing changes,
-//! the round fails with HELD BACK); then, for the registry's subjects
-//! (`registry::subjects_to_check`: people not offboarded, owners of active devices and of live
-//! app grants), in this order:
+//! A round: read the house directory's snapshot ([`crate::directory`]: a stale, incomplete,
+//! empty or unknown snapshot fails the round and changes nothing); refuse to act on a directory
+//! that names nobody we know ([`check_guards`]); hold back a mass removal ([`MassRemoval`], the
+//! contract's removal cap: at least 3, and more than half, of the people with active devices
+//! would lose them at once: nothing changes, the round fails with HELD BACK); then, for the
+//! registry's subjects (`registry::subjects_to_check`: people not offboarded, owners of active
+//! devices and of live app grants), in this order:
 //!
 //! 1. no longer allowed (deactivated, deleted, or out of every policy's groups), and found so by
 //!    the previous round too (`person.absent_since`; the first such round only notes it, so an
-//!    Authentik edit in progress costs nobody a re-enrolment): `registry::offboard_person`
+//!    edit in progress costs nobody a re-enrolment): `registry::offboard_person`
 //!    (portal session and admin right end, app grants revoked), committed; then every active
 //!    device revoked with Disconnect-Requests ([`actions::revoke_now`]). Someone offboarded
 //!    before with devices left loses them at once;
@@ -23,10 +24,10 @@
 //! the hold and the second round: everyone the directory no longer allows is offboarded now.
 //! `NETPORTAL_OFFBOARD_ALLOW_MASS=1` waives the hold only.
 //!
-//! People only in Authentik are ignored. The round is recorded as the job `offboarding`
+//! People only in the directory are ignored. The round is recorded as the job `offboarding`
 //! (`job_begin` / `job_end`: attempt, success or error, duration, counts as cursor) and holds the
 //! advisory lock `hashtext('netportal-job:offboarding')`, so two processes never reconcile at
-//! once. Without `NETPORTAL_AUTHENTIK_API` or the token the offboarding is off: nothing is read,
+//! once. Without `NETPORTAL_DIRECTORY_URL` and its token the offboarding is off: nothing is read,
 //! changed or recorded (the staleness alert on `netportal_offboarding_last_success_timestamp_seconds`
 //! fires).
 
@@ -43,7 +44,7 @@ use sqlx::Executor;
 use time::OffsetDateTime;
 
 use crate::actions;
-use crate::directory::{Access, Directory, DirectoryError, REQUEST_TIMEOUT, UsersApi};
+use crate::directory::{Access, Directory, DirectoryClient, DirectoryError, REQUEST_TIMEOUT};
 use crate::disconnect::{Disconnector, RadiusDisconnector};
 
 const LOG: &str = "netportal.offboarding";
@@ -140,30 +141,27 @@ pub fn check_mass(losing: usize, base: usize, options: &RoundOptions) -> Result<
     }
     Err(OffboardError::HeldBack(format!(
         "{losing} of the {base} people with active devices would lose them at once (at least {} and more than {} %); \
-         check the directory (the API token's rights, renamed groups, members moved into subgroups); if it is \
-         right, run one round with `netportal offboard --allow-mass`",
+         check the directory (renamed groups, people missing from the snapshot); if it is right, run one round \
+         with `netportal offboard --allow-mass`",
         options.mass.min, options.mass.percent
     )))
 }
 
-/// Refuse a directory that would offboard everyone, before anything is changed:
-/// - no users at all (Python's guard);
-/// - nobody active in a policy's groups (a renamed group, a token that sees no groups);
+/// Refuse a directory that would offboard everyone, before anything is changed (an empty one
+/// never gets here: [`crate::directory`] refuses it):
+/// - nobody active in a policy's groups (a renamed group);
 /// - none of the registry's people in the directory although it knows two or more (another
-///   Authentik, or a changed OIDC subject mode: the uids no longer match the subs).
+///   provider, or new subjects: run `netportal replace-subjects` first, docs/SUBJECTS.md).
 pub fn check_guards(directory: &Directory, access: &Access, subjects: &BTreeSet<String>) -> Result<(), OffboardError> {
-    if directory.is_empty() {
-        return Err(OffboardError::Guard("Authentik returned no users".into()));
-    }
     if access.allowed.is_empty() {
         return Err(OffboardError::Guard(format!(
-            "none of the {} users in Authentik is active in a Wi-Fi policy's groups",
+            "none of the {} people in the directory is active in a Wi-Fi policy's groups",
             directory.len()
         )));
     }
     if subjects.len() >= 2 && !subjects.iter().any(|s| directory.contains(s)) {
         return Err(OffboardError::Guard(format!(
-            "none of the {} people in the registry is in Authentik (another directory, or a changed subject mode?)",
+            "none of the {} people in the registry is in the directory (another provider, or new subjects?)",
             subjects.len()
         )));
     }
@@ -231,17 +229,8 @@ pub async fn reconcile<D: Disconnector>(
     Ok(report)
 }
 
-/// One round against the database: lock, `job_begin`, read the directory, reconcile,
-/// `job_end` (success with the counts, or the error). The directory is read in full before
-/// anything is changed.
-pub async fn round<D: Disconnector>(
-    database_url: &str,
-    api: &UsersApi,
-    policies: &Policies,
-    disconnector: &D,
-    options: &RoundOptions,
-) -> Result<RoundReport, OffboardError> {
-    let started = Instant::now();
+/// A connection holding the offboarding's lock, or `Locked` (a round is running).
+async fn locked(database_url: &str) -> Result<Db, OffboardError> {
     let mut db = Db::connect(database_url).await?;
     let held: bool = {
         let conn = db.autocommit().await?;
@@ -253,10 +242,34 @@ pub async fn round<D: Disconnector>(
         let _ = db.close().await;
         return Err(OffboardError::Locked(JOB));
     }
+    Ok(db)
+}
+
+/// Roll back what is open, release the lock, close.
+async fn release(mut db: Db) {
+    let _ = db.rollback().await;
+    if let Ok(conn) = db.autocommit().await {
+        let _ = sqlx::query("SELECT pg_advisory_unlock(hashtext($1))").bind(LOCK_KEY).execute(conn).await;
+    }
+    let _ = db.close().await; // closing releases the lock anyway
+}
+
+/// One round against the database: lock, `job_begin`, read the directory, reconcile,
+/// `job_end` (success with the counts, or the error). The directory is read and checked before
+/// anything is changed.
+pub async fn round<D: Disconnector>(
+    database_url: &str,
+    client: &DirectoryClient,
+    policies: &Policies,
+    disconnector: &D,
+    options: &RoundOptions,
+) -> Result<RoundReport, OffboardError> {
+    let started = Instant::now();
+    let mut db = locked(database_url).await?;
     let result = async {
         registry::job_begin(&mut db, JOB).await?;
         db.commit().await?;
-        let directory = api.read().await?;
+        let directory = client.read(OffsetDateTime::now_utc()).await?;
         reconcile(&mut db, &directory, policies, disconnector, options).await
     }
     .await;
@@ -281,11 +294,24 @@ pub async fn round<D: Disconnector>(
             Err(error)
         }
     };
-    let _ = db.rollback().await;
-    if let Ok(conn) = db.autocommit().await {
-        let _ = sqlx::query("SELECT pg_advisory_unlock(hashtext($1))").bind(LOCK_KEY).execute(conn).await;
-    }
-    let _ = db.close().await; // closing releases the lock anyway
+    release(db).await;
+    result
+}
+
+/// `netportal replace-subjects OLD=NEW...` (docs/SUBJECTS.md): `registry::replace_subjects` in
+/// one transaction under the offboarding's lock, committed only when every pair worked. A
+/// running round refuses it (`Locked`); the offboarding must be stopped anyway, from the switch
+/// of the provider until this has run, or a round would find the old subjects gone.
+pub async fn replace_subjects(
+    database_url: &str,
+    pairs: &[(String, String)],
+) -> Result<Vec<registry::Replaced>, OffboardError> {
+    let mut db = locked(database_url).await?;
+    let result = match registry::replace_subjects(&mut db, pairs).await {
+        Ok(replaced) => db.commit().await.map(|()| replaced).map_err(OffboardError::from),
+        Err(e) => Err(e.into()),
+    };
+    release(db).await;
     result
 }
 
@@ -302,25 +328,25 @@ async fn record(
     Ok(())
 }
 
-/// The users API of the settings, `None` when the offboarding is off.
-fn users_api(settings: &OffboardSettings) -> Result<Option<UsersApi>, OffboardError> {
-    match (&settings.authentik_api, &settings.authentik_token) {
-        (Some(api), Some(token)) => Ok(Some(UsersApi::new(api, token.clone(), REQUEST_TIMEOUT)?)),
-        _ => Ok(None),
+/// The directory client of the settings, `None` when the offboarding is off.
+fn directory_client(settings: &OffboardSettings) -> Result<Option<DirectoryClient>, OffboardError> {
+    match &settings.directory {
+        Some(directory) => Ok(Some(DirectoryClient::new(directory, REQUEST_TIMEOUT)?)),
+        None => Ok(None),
     }
 }
 
 /// One round, or nothing when the offboarding is off (`Ok(None)`). Logs what was changed.
 async fn one_round<D: Disconnector>(
     settings: &OffboardSettings,
-    api: Option<&UsersApi>,
+    client: Option<&DirectoryClient>,
     disconnector: &D,
     options: &RoundOptions,
 ) -> Result<Option<RoundReport>, OffboardError> {
-    let Some(api) = api else {
+    let Some(client) = client else {
         return Ok(None);
     };
-    let report = round(settings.database_url.expose(), api, &settings.policies, disconnector, options).await?;
+    let report = round(settings.database_url.expose(), client, &settings.policies, disconnector, options).await?;
     if report.revoked > 0 || report.moved > 0 || report.pending > 0 {
         tracing::info!(
             target: LOG,
@@ -355,15 +381,12 @@ pub async fn run(settings: &OffboardSettings, every: u64, allow_mass: bool) -> R
     }
     let options = RoundOptions::new(settings.mass, allow_mass);
     let disconnector = RadiusDisconnector::new(&settings.dae);
-    let api = users_api(settings)?;
-    if api.is_none() {
-        tracing::warn!(
-            target: LOG,
-            "offboarding is off: NETPORTAL_AUTHENTIK_API or NETPORTAL_AUTHENTIK_TOKEN is not set"
-        );
+    let client = directory_client(settings)?;
+    if client.is_none() {
+        tracing::warn!(target: LOG, "offboarding is off: NETPORTAL_DIRECTORY_URL is not set");
     }
     if every == 0 {
-        let result = one_round(settings, api.as_ref(), &disconnector, &options).await;
+        let result = one_round(settings, client.as_ref(), &disconnector, &options).await;
         let beat = touch(&settings.heartbeat);
         result?;
         beat?;
@@ -379,8 +402,14 @@ pub async fn run(settings: &OffboardSettings, every: u64, allow_mass: bool) -> R
         signal.await;
         let _ = stop_tx.send(true);
     };
-    let offboarding =
-        run_loop(settings, api.as_ref(), &disconnector, &options, Duration::from_secs(every), stopped(stop_rx.clone()));
+    let offboarding = run_loop(
+        settings,
+        client.as_ref(),
+        &disconnector,
+        &options,
+        Duration::from_secs(every),
+        stopped(stop_rx.clone()),
+    );
     let recheck = crate::recheck::run_loop(settings, &disconnector, stopped(stop_rx));
     let (code, (), ()) = tokio::join!(offboarding, recheck, stop_on_signal);
     Ok(code)
@@ -390,7 +419,7 @@ pub async fn run(settings: &OffboardSettings, every: u64, allow_mass: bool) -> R
 /// finishes, so no revoked device misses its Disconnect-Request). Returns the exit code 0.
 pub async fn run_loop<D: Disconnector>(
     settings: &OffboardSettings,
-    api: Option<&UsersApi>,
+    client: Option<&DirectoryClient>,
     disconnector: &D,
     options: &RoundOptions,
     every: Duration,
@@ -398,7 +427,7 @@ pub async fn run_loop<D: Disconnector>(
 ) -> i32 {
     let mut stop = std::pin::pin!(stop);
     loop {
-        if let Err(e) = one_round(settings, api, disconnector, options).await {
+        if let Err(e) = one_round(settings, client, disconnector, options).await {
             tracing::error!(target: LOG, "offboarding failed: {e}");
         }
         if let Err(e) = touch(&settings.heartbeat) {

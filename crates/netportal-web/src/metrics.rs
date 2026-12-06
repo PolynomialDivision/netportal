@@ -174,7 +174,7 @@ impl Metrics {
         );
         registry.register(
             "netportal_offboarding_last_success_timestamp_seconds",
-            "When the Authentik reconciliation last succeeded",
+            "When the offboarding (reconciliation with the house directory) last succeeded",
             offboarding_last.clone(),
         );
         registry.register(

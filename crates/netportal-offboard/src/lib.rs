@@ -1,9 +1,9 @@
-//! Offboarding: reconcile the registry with Authentik's directory (Python
+//! Offboarding: reconcile the registry with the house directory (Python
 //! `netportal/offboarding.py` and the `offboard` command of `netportal/__main__.py`, INVENTORY 8).
 //!
-//! - [`directory`]: the users API, read completely or not at all;
+//! - [`directory`]: the directory's snapshot and the contract's rules for using it;
 //! - [`offboarding`]: the round (guards, reconciliation, job record, lock) and the sidecar loop
-//!   with its heartbeat;
+//!   with its heartbeat; the one-time subject replacement under the same lock;
 //! - [`actions`]: revocation and policy moves with their Disconnect-Requests, shared with the
 //!   portal (Python `web.revoke_now`, `web.apply_policy`);
 //! - [`disconnect`]: the Disconnect-Request seam (the packet is `netportal-pki`'s);

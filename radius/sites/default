@@ -1,7 +1,7 @@
 # The house Wi-Fi's RADIUS server: EAP-TLS for the residents' SSID, every decision from the
 # device registry (view radius.valid_cert, through check-eap-tls); MAC authentication for the
 # IoT SSID (house-infra docs/IOT-ACCESS.md 6.3: the view radius.iot_mac decides, the elsif
-# branch in authorize below). Authentik is never asked, so Wi-Fi works while it is down. Wired
+# branch in authorize below). The identity provider is never asked, so Wi-Fi works while it is down. Wired
 # 802.1X will use the EAP path (docs: NETWORK-ACCESS.md).
 #
 # Fail closed, written positively (see check-eap-tls): access only inside an "if" whose test

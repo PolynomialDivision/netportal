@@ -6,7 +6,7 @@
 //!   fixed salt, so another secret means no session, and nothing in the cookie is readable.
 //! - Name `__Host-netportal` with `Secure` when `NETPORTAL_BASE_URL` is https (the prefix
 //!   requires Secure, `Path=/` and no `Domain`), `netportal` over plain http (local tests only);
-//!   always `HttpOnly`, `SameSite=Lax` (the login comes back from Authentik as a cross-site
+//!   always `HttpOnly`, `SameSite=Lax` (the login comes back from the provider as a cross-site
 //!   navigation), `Path=/`, no `Domain`.
 //! - The limits are enforced on the server from the timestamps inside the cookie: a login ends
 //!   [`IDLE_S`] after the last request and [`MAX_S`] after the login however busy (a login time
@@ -22,7 +22,7 @@
 //!
 //! The cookie carries who it is (sub, names), the login's times and session id, the CSRF token,
 //! where the login goes back to and the pending OIDC logins (state, nonce, PKCE verifier); never
-//! a right: admin comes from the registry on every request, and is checked with Authentik
+//! a right: admin comes from the registry on every request, and is checked against the house directory
 //! wherever it is used ([`crate::rights`]).
 
 use axum::http::HeaderMap;
@@ -38,7 +38,7 @@ pub const IDLE_S: i64 = 8 * 3600;
 /// ... and this long after the login, however busy (seconds; the registry's session rows end
 /// then too).
 pub const MAX_S: i64 = netportal_core::registry::SESSION_LIFETIME.whole_seconds();
-/// A started login (Authentik's form) must come back within this time (seconds).
+/// A started login (the provider's form) must come back within this time (seconds).
 pub const PENDING_LOGIN_S: i64 = 20 * 60;
 /// Logins started at once (several tabs) that may be pending together.
 pub const PENDING_LOGINS: usize = 4;

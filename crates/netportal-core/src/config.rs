@@ -330,6 +330,32 @@ fn socket_address(env: &dyn Env, name: &str) -> Result<Option<String>> {
     Ok(Some(text))
 }
 
+/// The house directory (house-infra `docs/DIRECTORY-CONTRACT.md`): where people and groups are
+/// read, by the offboarding and by the portal's admin check, each with its own token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectorySettings {
+    /// `NETPORTAL_DIRECTORY_URL` (`http://directory:8080`): the service's base URL; the snapshot
+    /// is `<url>/v1/snapshot`
+    pub url: String,
+    /// `NETPORTAL_DIRECTORY_TOKEN` / `_FILE`: this consumer's bearer token
+    pub token: Secret<String>,
+    /// `NETPORTAL_DIRECTORY_MAX_AGE_S` (300, 30..=86400): a snapshot whose `generated_at` is older
+    /// is refused
+    pub max_age: Duration,
+}
+
+/// `NETPORTAL_DIRECTORY_URL` and `NETPORTAL_DIRECTORY_TOKEN`: both, or neither (`None`).
+fn directory(env: &dyn Env) -> Result<Option<DirectorySettings>> {
+    let url = http_url(env, "NETPORTAL_DIRECTORY_URL")?;
+    let token = secret(env, "NETPORTAL_DIRECTORY_TOKEN")?;
+    let max_age = Duration::from_secs(integer(env, "NETPORTAL_DIRECTORY_MAX_AGE_S", 300u64, 30..=86400)?);
+    match (url, token) {
+        (Some(url), Some(token)) => Ok(Some(DirectorySettings { url, token, max_age })),
+        (None, None) => Ok(None),
+        _ => err("NETPORTAL_DIRECTORY_URL and NETPORTAL_DIRECTORY_TOKEN: set both or neither"),
+    }
+}
+
 // --- the portal ----------------------------------------------------------------------------------
 
 /// Everything `netportal serve` needs.
@@ -352,7 +378,8 @@ pub struct PortalSettings {
     pub database_url: Secret<String>,
     /// `NETPORTAL_SESSION_SECRET` / `_FILE`: the cookie key material, at least 32 bytes
     pub session_secret: Secret<String>,
-    /// `NETPORTAL_OIDC_ISSUER`, as given (Authentik's issuer ends with a slash)
+    /// `NETPORTAL_OIDC_ISSUER`: exactly the provider's issuer (the ID token's `iss`, with its
+    /// trailing slash if it has one); discovery is read below it
     pub oidc_issuer: String,
     /// `NETPORTAL_OIDC_CLIENT_ID`
     pub oidc_client_id: String,
@@ -400,11 +427,9 @@ pub struct PortalSettings {
     /// `NETPORTAL_METRICS_TOKEN` / `_FILE` (at least 32 bytes; unset: none): `/metrics` answers
     /// 401 without `Authorization: Bearer <token>`
     pub metrics_token: Option<Secret<String>>,
-    /// `NETPORTAL_AUTHENTIK_API` (`https://login.<domain>/api/v3`): where every request that uses
-    /// admin rights checks them live; `None` (or no token): admin requests are refused
-    pub authentik_api: Option<String>,
-    /// `NETPORTAL_AUTHENTIK_TOKEN` / `_FILE`: the read-only users API token
-    pub authentik_token: Option<Secret<String>>,
+    /// the house directory, where admin rights are checked (its minimal view is enough); `None`:
+    /// every admin request is refused
+    pub directory: Option<DirectorySettings>,
 }
 
 /// The shortest `NETPORTAL_METRICS_TOKEN` (bytes).
@@ -461,8 +486,7 @@ impl PortalSettings {
             metrics_listen: socket_address(env, "NETPORTAL_METRICS_LISTEN")?,
             max_devices: integer(env, "NETPORTAL_MAX_DEVICES", 20, 1..=1000)?,
             metrics_token: metrics_token(env)?,
-            authentik_api: http_url(env, "NETPORTAL_AUTHENTIK_API")?,
-            authentik_token: secret(env, "NETPORTAL_AUTHENTIK_TOKEN")?,
+            directory: directory(env)?,
         })
     }
 
@@ -471,9 +495,9 @@ impl PortalSettings {
         self.base_url.starts_with("https://")
     }
 
-    /// Whether admin rights can be checked live (API URL and token set).
+    /// Whether admin rights can be checked (the directory is set).
     pub fn admin_check_enabled(&self) -> bool {
-        self.authentik_api.is_some() && self.authentik_token.is_some()
+        self.directory.is_some()
     }
 }
 
@@ -483,10 +507,8 @@ impl PortalSettings {
 #[derive(Debug, Clone)]
 pub struct OffboardSettings {
     pub database_url: Secret<String>,
-    /// `NETPORTAL_AUTHENTIK_API` (`https://login.<domain>/api/v3`); `None`: offboarding is off
-    pub authentik_api: Option<String>,
-    /// `NETPORTAL_AUTHENTIK_TOKEN` / `_FILE`; `None`: offboarding is off
-    pub authentik_token: Option<Secret<String>>,
+    /// the house directory; `None`: offboarding is off
+    pub directory: Option<DirectorySettings>,
     pub policies: Policies,
     pub dae: DaeSettings,
     /// `NETPORTAL_HEARTBEAT` (`/tmp/netportal-offboard.heartbeat`): touched after every round
@@ -536,8 +558,7 @@ impl OffboardSettings {
     pub fn from_env(env: &dyn Env) -> Result<Self> {
         Ok(OffboardSettings {
             database_url: required_secret(env, "NETPORTAL_DATABASE_URL")?,
-            authentik_api: http_url(env, "NETPORTAL_AUTHENTIK_API")?,
-            authentik_token: secret(env, "NETPORTAL_AUTHENTIK_TOKEN")?,
+            directory: directory(env)?,
             policies: policies(env)?,
             dae: dae(env)?,
             heartbeat: PathBuf::from(or_default(env, "NETPORTAL_HEARTBEAT", "/tmp/netportal-offboard.heartbeat")),
@@ -551,10 +572,15 @@ impl OffboardSettings {
         })
     }
 
-    /// Whether the directory can be read (API URL and token set).
+    /// Whether the directory can be read (URL and token set).
     pub fn enabled(&self) -> bool {
-        self.authentik_api.is_some() && self.authentik_token.is_some()
+        self.directory.is_some()
     }
+}
+
+/// `NETPORTAL_DATABASE_URL` / `_FILE` alone (`netportal replace-subjects`).
+pub fn database_url(env: &dyn Env) -> Result<Secret<String>> {
+    required_secret(env, "NETPORTAL_DATABASE_URL")
 }
 
 // --- init-db -------------------------------------------------------------------------------------
@@ -842,7 +868,7 @@ mod tests {
             ("NETPORTAL_RADIUS_SERVER_NAME", "radius.example.org"),
             ("NETPORTAL_DATABASE_URL", "postgresql://u:p@db/netportal"),
             ("NETPORTAL_SESSION_SECRET", "0123456789abcdef0123456789abcdef"),
-            ("NETPORTAL_OIDC_ISSUER", "https://login.example.org/application/o/netportal/"),
+            ("NETPORTAL_OIDC_ISSUER", "https://id.example.org/auth/v1/"),
             ("NETPORTAL_OIDC_CLIENT_ID", "netportal"),
             ("NETPORTAL_OIDC_CLIENT_SECRET", "oidc-secret"),
             ("NETPORTAL_POLICIES", POLICIES),
@@ -891,9 +917,9 @@ mod tests {
         assert_eq!((s.db_pool_size, s.max_requests, s.max_devices), (10, 128, 20));
         assert_eq!(s.metrics_listen, None);
         assert!(s.metrics_token.is_none());
-        assert_eq!((s.authentik_api.as_deref(), s.authentik_token.is_some()), (None, false));
+        assert_eq!(s.directory, None);
         assert!(!s.admin_check_enabled());
-        assert_eq!(s.oidc_issuer, "https://login.example.org/application/o/netportal/");
+        assert_eq!(s.oidc_issuer, "https://id.example.org/auth/v1/");
     }
 
     #[test]
@@ -903,19 +929,27 @@ mod tests {
             portal_env(),
             &[
                 ("NETPORTAL_METRICS_TOKEN", &token),
-                ("NETPORTAL_AUTHENTIK_API", "https://login.example.org/api/v3/"),
-                ("NETPORTAL_AUTHENTIK_TOKEN", "reader"),
+                ("NETPORTAL_DIRECTORY_URL", "http://directory:8080/"),
+                ("NETPORTAL_DIRECTORY_TOKEN", "reader"),
             ],
         ))
         .expect("settings");
         assert_eq!(s.metrics_token.as_ref().map(|t| t.expose().as_str()), Some(token.as_str()));
-        assert_eq!(s.authentik_api.as_deref(), Some("https://login.example.org/api/v3"));
+        let directory = s.directory.clone().expect("directory");
+        assert_eq!((directory.url.as_str(), directory.max_age), ("http://directory:8080", Duration::from_secs(300)));
         assert!(s.admin_check_enabled());
         assert_eq!(
             portal_err(&[("NETPORTAL_METRICS_TOKEN", &"m".repeat(METRICS_TOKEN_MIN - 1))]),
             "NETPORTAL_METRICS_TOKEN: at least 32 bytes"
         );
-        assert!(portal_err(&[("NETPORTAL_AUTHENTIK_API", "login:9000")]).starts_with("NETPORTAL_AUTHENTIK_API"));
+        assert!(portal_err(&[("NETPORTAL_DIRECTORY_URL", "directory:8080")]).starts_with("NETPORTAL_DIRECTORY_URL"));
+        // half a directory is a mistake, not "off"
+        for half in [("NETPORTAL_DIRECTORY_URL", "http://directory:8080"), ("NETPORTAL_DIRECTORY_TOKEN", "reader")] {
+            assert!(portal_err(&[half]).contains("set both or neither"), "{half:?}");
+        }
+        let both = [("NETPORTAL_DIRECTORY_URL", "http://directory:8080"), ("NETPORTAL_DIRECTORY_TOKEN", "reader")];
+        let e = portal_err(&[both[0], both[1], ("NETPORTAL_DIRECTORY_MAX_AGE_S", "29")]);
+        assert!(e.starts_with("NETPORTAL_DIRECTORY_MAX_AGE_S"), "{e}");
         // from a file mounted read-only for the container's user (house-infra: mode 0400, uid 10001)
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("metrics-token");
@@ -1013,7 +1047,7 @@ mod tests {
                 ("NETPORTAL_PROMETHEUS_URL", " http://prometheus:9090/ "),
                 ("NETPORTAL_PASSPOINT", "TRUE"),
                 ("NETPORTAL_HOME_URL", "https://house.example.org/"),
-                ("NETPORTAL_LOGOUT_URL", "https://login.example.org/if/flow/house-logout/"),
+                ("NETPORTAL_LOGOUT_URL", "https://id.example.org/auth/v1/oidc/logout"),
                 ("NETPORTAL_PROMETHEUS_TIMEOUT", "2.5"),
                 ("NETPORTAL_ADMIN_GROUPS", " it-admins, house-admins ,,"),
             ],
@@ -1022,7 +1056,7 @@ mod tests {
         assert_eq!(s.prometheus_url.as_deref(), Some("http://prometheus:9090"));
         assert!(s.passpoint);
         assert_eq!(s.home_url, "https://house.example.org/");
-        assert_eq!(s.logout_url.as_deref(), Some("https://login.example.org/if/flow/house-logout/"));
+        assert_eq!(s.logout_url.as_deref(), Some("https://id.example.org/auth/v1/oidc/logout"));
         assert_eq!(s.prometheus_timeout, Duration::from_millis(2500));
         assert_eq!(s.policies.admin_groups.len(), 2);
     }
@@ -1222,12 +1256,14 @@ mod tests {
         assert!(!s.enabled());
         assert_eq!(s.heartbeat, PathBuf::from("/tmp/netportal-offboard.heartbeat"));
         let mut env = env;
-        env.insert("NETPORTAL_AUTHENTIK_API", "https://login.example.org/api/v3/");
-        env.insert("NETPORTAL_AUTHENTIK_TOKEN", "t");
+        env.insert("NETPORTAL_DIRECTORY_URL", "http://directory:8080");
+        env.insert("NETPORTAL_DIRECTORY_TOKEN", "t");
+        env.insert("NETPORTAL_DIRECTORY_MAX_AGE_S", "900");
         env.insert("NETPORTAL_HEARTBEAT", "/run/hb");
         let s = OffboardSettings::from_env(&env).expect("settings");
         assert!(s.enabled());
-        assert_eq!(s.authentik_api.as_deref(), Some("https://login.example.org/api/v3"));
+        let directory = s.directory.clone().expect("directory");
+        assert_eq!((directory.url.as_str(), directory.max_age), ("http://directory:8080", Duration::from_secs(900)));
         assert_eq!(s.heartbeat, PathBuf::from("/run/hb"));
         let s = InitDbSettings::from_env(&env).expect("settings");
         assert_eq!(s.policies.list.len(), 2);

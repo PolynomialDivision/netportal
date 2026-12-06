@@ -1,4 +1,4 @@
-"""Offboarding black-box (INVENTORY 8): `netportal offboard` against the mock Authentik users API,
+"""Offboarding black-box (INVENTORY 8): `netportal offboard` against the mock house directory,
 observed over HTTP (sessions, app tokens), at the fake access point (Disconnect-Requests) and
 through the registry adapter (people, devices, audit).
 
@@ -13,7 +13,7 @@ from test_letswifi import WINDOWS, Flow
 
 
 class OffboardingTests(ContractCase):
-    """INVENTORY 8.1 (users API, safety guard), 8.2 (reconciliation), 8.3 (heartbeat), 7.1 (Disconnect)."""
+    """INVENTORY 8.1 (the directory, safety guard), 8.2 (reconciliation), 8.3 (heartbeat), 7.1 (Disconnect)."""
 
     def setUp(self):
         idp_directory(reset=True)
@@ -61,7 +61,7 @@ class OffboardingTests(ContractCase):
         self.assertEqual(browser.get("/").status_code, 200)
 
     def test_lost_access_is_offboarded(self):
-        """8.2: deactivated, out of every Wi-Fi group, or deleted in Authentik -> person
+        """8.2: deactivated, out of every Wi-Fi group, or deleted in the directory -> person
         offboarded, every device revoked with a Disconnect-Request, app grants revoked, the portal
         session ends at the next request."""
         inactive, b1, cert1, dev1 = self.resident_with_device("off-inactive")
@@ -130,7 +130,7 @@ class OffboardingTests(ContractCase):
 
     def test_losing_admin_ends_the_portal_sessions(self):
         """Security review 2026-10-29 L2: a round that takes the admin right away ends the
-        person's portal sessions (the next page logs in again, with Authentik's groups)."""
+        person's portal sessions (the next page logs in again, with the provider's groups)."""
         adm = Person(["it-admins"], "off-adm3")
         ab = A.browser().logged_in(adm)
         self.assertEqual(ab.get("/admin").status_code, 200)
@@ -154,8 +154,8 @@ class OffboardingTests(ContractCase):
 
     def test_a_mass_removal_is_held_back(self):
         """Security review 2026-10-29 M1 (house-infra vault-orgs' rule): a directory that would
-        take the devices of at least 3 and more than half of the people who have devices (an API
-        token with narrowed rights, a renamed group, members moved into subgroups) changes
+        take the devices of at least 3 and more than half of the people who have devices (a token
+        with narrowed rights, a renamed group, members moved into subgroups) changes
         nothing; the round fails (HELD BACK), so the staleness alert fires."""
         p, b, _, dev = self.resident_with_device("off-mass", session=False)
         for i in range(2):                              # at least 3 with devices, however the suite runs
@@ -172,26 +172,18 @@ class OffboardingTests(ContractCase):
         self.assertEqual(A.nas.received(), [])
         self.assertTrue(self.heartbeat.exists())
 
-    def test_all_pages_are_read(self):
-        """8.1: the users API is paged (Authentik: pagination.next = next page number); people on
-        later pages are not offboarded; groups are asked for (include_groups=true)."""
-        last = resident("off-page")
+    def test_the_snapshot_is_read_with_the_token(self):
+        """8.1: one read of the house directory's snapshot per round, with the consumer's token;
+        people in it are not offboarded."""
+        last = resident("off-snap")
         lb = A.browser().logged_in(last)
-        idp_directory(page_size=3)
         out = self.offboard()
         self.assertEqual(out.returncode, 0, out.stderr[-2000:])
         self.assertUntouched(last, lb, [])
         calls = idp_api_requests()
-        self.assertGreaterEqual(len(calls), 2)
-        pages = []
-        for call in calls:
-            self.assertTrue(call["authorized"], call)
-            q = dict(p.split("=", 1) for p in call["query"].split("&") if "=" in p)
-            self.assertEqual(q.get("include_groups"), "true", call)
-            pages.append(int(q.get("page", "1")))
-        self.assertEqual(pages, list(range(1, len(pages) + 1)))
+        self.assertEqual([(c["path"], c["authorized"]) for c in calls], [("/v1/snapshot", True)])
 
-    def test_people_only_in_authentik_are_ignored(self):
+    def test_people_only_in_the_directory_are_ignored(self):
         stranger = Person(["residents"], "off-stranger")
         idp_directory(override={stranger.sub: stranger.json()})
         out = self.offboard()
@@ -212,26 +204,35 @@ class OffboardingTests(ContractCase):
         self.assertEqual(A.nas.received(), [])
         self.assertTrue(self.heartbeat.exists(), "the heartbeat is touched after a failed round too")
 
-    def test_api_failure_changes_nothing(self):
-        """8.1 safety: an HTTP error of the users API -> the round fails (exit 1), nothing revoked."""
-        idp_directory(fail=500)
+    def test_directory_failure_changes_nothing(self):
+        """8.1 safety: an HTTP error (503: no complete snapshot yet) -> the round fails (exit 1),
+        nothing revoked."""
+        idp_directory(fail=503)
         self.check_nothing_changes()
 
     def test_wrong_token_changes_nothing(self):
-        self.check_nothing_changes(NETPORTAL_AUTHENTIK_TOKEN="not-the-reader-token")
+        self.check_nothing_changes(NETPORTAL_DIRECTORY_TOKEN="not-the-reader-token")
 
     def test_empty_directory_changes_nothing(self):
-        """8.1 safety: zero users -> refuse to offboard everyone."""
+        """8.1 safety: nobody in the snapshot -> refuse to offboard everyone."""
         idp_directory(only=[])
         self.check_nothing_changes()
 
-    def test_unreachable_api_changes_nothing(self):
-        self.check_nothing_changes(NETPORTAL_AUTHENTIK_API="http://127.0.0.1:9/api/v3")
+    def test_refused_snapshots_change_nothing(self):
+        """The contract's consumer rules: incomplete, too old, an unknown schema."""
+        for envelope in ({"complete": False}, {"generated_at": "2020-01-01T00:00:00Z"}, {"schema": 2}):
+            with self.subTest(envelope=envelope):
+                idp_directory(reset=True, snapshot=envelope)
+                self.check_nothing_changes()
 
-    def test_switched_off_without_api(self):
-        """8.1 off switch: no NETPORTAL_AUTHENTIK_API -> nothing is done, and the round is not
-        counted as a success (the staleness alert fires)."""
-        self.check_nothing_changes(expect_exit_nonzero=False, NETPORTAL_AUTHENTIK_API="")
+    def test_unreachable_directory_changes_nothing(self):
+        self.check_nothing_changes(NETPORTAL_DIRECTORY_URL="http://127.0.0.1:9")
+
+    def test_switched_off_without_directory(self):
+        """8.1 off switch: no NETPORTAL_DIRECTORY_URL and token -> nothing is done, and the round
+        is not counted as a success (the staleness alert fires)."""
+        self.check_nothing_changes(expect_exit_nonzero=False, NETPORTAL_DIRECTORY_URL="",
+                                   NETPORTAL_DIRECTORY_TOKEN="")
 
     def test_every_n_seconds(self):
         """1.1/8.3: offboard --every N runs rounds forever and touches the heartbeat after each."""

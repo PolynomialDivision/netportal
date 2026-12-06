@@ -3,13 +3,13 @@
 The suites test the portal from outside: the `netportal` binary (`crates/netportal`), the
 FreeRADIUS configuration (`radius/`) and the registry schema (`migrations/`, `sql/`). They are
 Python scripts (test tooling only: `requests`, `psycopg`, `cryptography`), plus the mock
-Authentik and, for certificates the portal would never issue, the small Rust tool
+OIDC provider and house directory and, for certificates the portal would never issue, the small Rust tool
 `radius/certs`. Unit tests live in the crates (`cargo test`).
 
 | Suite | What it is | Command |
 |---|---|---|
 | `contract/` | 194 black-box tests (about 760 assertion call sites, many inside loops and subtests) over HTTP, the mock IdP, a fake access point (UDP Disconnect) and the CLI, against two portal instances | `tests/contract/run.sh` |
-| `integration/` | the whole path, 127 checks: login through the mock Authentik, enrolment per platform, EAP-TLS with eapol_test through FreeRADIUS (`radius/`), revocation with a Disconnect-Request to a fake access point, renewal, the Let's Wi-Fi flow, offboarding, admin, metrics, accounting, presence, the radius role's rights, fail-closed, the Disconnect reconciliation (a lost Disconnect cut later by the sidecar, a stale record settled by a NAK 503) | `tests/integration/run.sh` |
+| `integration/` | the whole path, 127 checks: login through the mock provider, enrolment per platform, EAP-TLS with eapol_test through FreeRADIUS (`radius/`), revocation with a Disconnect-Request to a fake access point, renewal, the Let's Wi-Fi flow, offboarding, admin, metrics, accounting, presence, the radius role's rights, fail-closed, the Disconnect reconciliation (a lost Disconnect cut later by the sidecar, a stale record settled by a NAK 503) | `tests/integration/run.sh` |
 | `radius/` | FreeRADIUS (`radius/`) against a database migrated by the binary, no portal, 73 checks: the RADIUS cases of `integration/e2e.py` (decisions, logged reasons, Class, the Accept's VLAN, sessions, accounting, the radius role, the pools, logging blocked or revoked, database down), the certificate-identity binding and no TLS session resumption | `tests/radius/run.sh` |
 | `js/` | the dashboard's ES modules (`crates/netportal-web/static/`) under Node's test runner, partly against the server's implementation as an oracle | `node --test tests/js/` |
 
@@ -118,8 +118,8 @@ adapter function against a database migrated by the binary (`tools/test-db.sh`, 
 
 * PostgreSQL 18 (Docker) at `127.0.0.1:25432`, one database per instance.
 * The mock IdP `contract/mock_idp.py` at `127.0.0.1:29000`. It imports
-  `integration/mock_authentik.py` by path and adds a directory separate from the login user,
-  pagination, failure modes, a request log and claims that can be left out.
+  `integration/mock_provider.py` by path and adds a directory separate from the login user,
+  snapshot overrides (incomplete, old, unknown schema), failure modes, a request log and claims that can be left out.
 * One PKI per instance from `netportal pki` (`tests/runs/contract/pki`, `pki-b`): the device
   CA's name constraints permit its own realm only, so the two realms cannot share one.
 * Two portal instances:
@@ -183,7 +183,7 @@ Section numbers refer to the inventory of the Python version (internal); "securi
 | `test_login.LoginTests` (12) | 4.4, 4.3 | authorization request (code, PKCE S256, state, nonce, scopes, redirect URI); person recorded; policy and admin from the groups; instance B's single policy and default admin group; refused without a policy or groups; missing `sub` (a 4xx, never a 500); claim fallbacks; replayed, cancelled and wrong-state callbacks give 400; a foreign callback keeps the session; a new login clears `offboarded` |
 | `test_login.ReturnToTests` (6) | 4.4 return-to | GET with its query, device page, download, consent POST rebuilt as the authorize URL, `back=/admin`, other POSTs go to `/`, and `/` sets no target |
 | `test_login.LogoutTests` (5) | 3.2 row 3, 4.4, owner's review 2026-10-29 | to `NETPORTAL_LOGOUT_URL` or `/`; the session ends, only this one (a copy of its cookie too, the person's other sessions stay); `POST /logout/all` ends every session of the person (CSRF), nobody else's |
-| `test_login.RegistryRightsTests` (7) | 4.3, owner's review 2026-10-29 | the registry's admin flag alone grants nothing (Authentik's users API is asked live; the flag is cleared and the session ends when it says no), granted with both, taken in the registry; out of the admin group in Authentik: the next admin page and the next direct admin API call refused, flag cleared, every session ended; Authentik failing: admin requests 503, resident pages fine; offboarded or deleted person ends the session at the next request (the CSRF token survives); admin powers over other people's devices |
+| `test_login.RegistryRightsTests` (7) | 4.3, owner's review 2026-10-29 | the registry's admin flag alone grants nothing (the house directory's snapshot decides; the flag is cleared and the session ends when it says no), granted with both, taken in the registry; out of the admin group in the directory: the next admin page and the next direct admin API call refused, flag cleared, every session ended; the directory failing: admin requests 503, resident pages fine; offboarded or deleted person ends the session at the next request (the CSRF token survives); admin powers over other people's devices |
 | `test_devices.EnrolTests` (5) | 3.2 row 7, 4.6 | each format; token ≥ 256 bits, about 10 minutes; default names; name stripped and cut to 60; bad formats 400; Passpoint off; recommended format per User-Agent |
 | `test_devices.DownloadTests` (8) | 4.6, 6.4 | Content-Type, file names (ASCII, default `Wi-Fi`), Passpoint framing, no-store; one-time; someone else's token refused and not used up; expired; revoked device; a new certificate per download, known to the registry |
 | `test_devices.RenewTests` (2) | 3.2 row 8, 6.2 | same device, new serial, overlap `NETPORTAL_RENEW_OVERLAP_DAYS` (2 and 5); revoked or foreign gives 404 |
@@ -204,8 +204,8 @@ Section numbers refer to the inventory of the Python version (internal); "securi
 | `test_headers.HeaderTests` (4) | 3.1, 3.4, 4.8, 3.2 row 32 | CSP per response as a directive set (scripts only on dashboard pages, `'self'`); nosniff; Referrer-Policy; Cache-Control; consent `form-action`; downloads; JavaScript MIME type for the ES modules; path traversal |
 | `test_metrics.MetricsTests` (4) | 10, 3.2 row 31 | family names and types the alert rules use (with the reconciliation's `netportal_disconnect_rechecks_total` and `netportal_locked_sessions_live`); label sets; values follow enrolment and revocation; 404 with `X-Forwarded-For` |
 | `test_metrics.MetricsTokenTests` (1) | owner's review 2026-10-29 | instance B's `NETPORTAL_METRICS_TOKEN_FILE` (a read-only file): 401 with `WWW-Authenticate: Bearer` without, with a wrong or another scheme's token; 200 with it; 404 through the proxy whatever the token |
-| `test_offboarding.OffboardingTests` (14) | 8.1-8.3, 7.1 | inactive, group lost or deleted: offboarded, devices revoked with a Disconnect, app tokens stopped, session ended; two rounds before a removal; a mass removal is held back (exit ≠ 0, nothing changed); moved out (guests VLAN, Disconnect); admin follows the groups, and losing it ends the sessions; pagination and `include_groups`; strangers ignored; API 500, wrong token, empty directory and unreachable API change nothing (exit ≠ 0, heartbeat still touched); off switch; `--every` |
-| `test_config.FileSecretTests` (4) | 2.1, 2.2 | secrets from `*_FILE` (database URL, session secret, OIDC client secret, DAE secret checked by the fake NAS, Authentik token); device CA key from a file |
+| `test_offboarding.OffboardingTests` (15) | 8.1-8.3, 7.1 | inactive, group lost or deleted: offboarded, devices revoked with a Disconnect, app tokens stopped, session ended; two rounds before a removal; a mass removal is held back (exit ≠ 0, nothing changed); moved out (guests VLAN, Disconnect); admin follows the groups, and losing it ends the sessions; one snapshot read with the token; strangers ignored; a 503, wrong token, empty, incomplete, old or unknown-schema snapshot and an unreachable directory change nothing (exit ≠ 0, heartbeat still touched); off switch; `--every` |
+| `test_config.FileSecretTests` (4) | 2.1, 2.2 | secrets from `*_FILE` (database URL, session secret, OIDC client secret, DAE secret checked by the fake NAS, directory token); device CA key from a file |
 | `test_config.StartupTests` (6) | 2.1, 2.2, 6.1 | missing or invalid settings, a secret set both as `NAME` and `NAME_FILE`, a device CA key in the environment (`NETPORTAL_DEVICE_CA_KEY_B64`) and a mismatched device CA key stop `serve` (exit ≠ 0); `init-db` checks its settings (it reads only the registry's) |
 | `test_config.InitDbTests` (1) | 1.1 | `init-db` on an empty database, twice; policies seeded |
 | `test_config.RegistryOutageTests` (2) | 1.3, 3.2 rows 30-31, 10 | database down: `/healthz` and pages give 5xx, the API a 5xx with a JSON error, `/metrics` shows `netportal_registry_up 0`; recovery without a restart; anonymous pages (`/welcome`, `/` to the login, static files, a 401 from the API) need no registry |
@@ -220,7 +220,7 @@ Section numbers refer to the inventory of the Python version (internal); "securi
   (`radius-test-certs`, built as in `radius/run.sh`: an unregistered device certificate, one
   from a foreign root and device CA with the same names, one the root signed directly;
   `tests/runs/integration/certs.json` names their device ids and serials);
-* the mock Authentik (`integration/mock_authentik.py`, `127.0.0.1:19000`);
+* the mock OIDC provider and directory (`integration/mock_provider.py`, `127.0.0.1:19000`);
 * the portal: `NETPORTAL_LISTEN=127.0.0.1:18080 $NETPORTAL_BIN serve`, `/metrics` on
   `127.0.0.1:18090`;
 * FreeRADIUS at 10.199.0.10, built from `radius/Dockerfile` (the production configuration);

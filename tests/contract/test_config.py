@@ -62,7 +62,7 @@ class FileSecretTests(ContractCase):
         self.assertTrue(packets[0]["valid"], packets[0])
         self.assertEqual(B.reg.audit(dev)[-1], (p.sub, "disconnect:ack"))
 
-    def test_authentik_token_from_a_file(self):
+    def test_directory_token_from_a_file(self):
         idp_directory(reset=True)
         before = B.reg.offboarding_last_success()
         time.sleep(1.1)

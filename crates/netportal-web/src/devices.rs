@@ -102,7 +102,7 @@ pub async fn enrol(State(app): State<App>, ctx: Ctx, mut reg: Reg) -> Result<Res
 
 /// The Wi-Fi device of this URL if this person may act on it, not revoked; else 404 (a home
 /// device's id too): their own, or (`admin_any`) another person's with the admin right checked
-/// live (refused when Authentik no longer confirms it, 503 when it cannot be asked). The
+/// live (refused when the directory no longer confirms it, 503 when it cannot be asked). The
 /// [`Admin`] when the device is someone else's.
 async fn own_device(
     app: &App,

@@ -1,101 +1,105 @@
-//! Shared test pieces: an in-process fake of Authentik's users API (paged like Authentik:
-//! `pagination.next` is the next page number, 0 on the last; with failure modes), a recording
-//! fake Disconnector, and a fresh registry database per test.
+//! Shared test pieces: an in-process fake house directory (`GET /v1/snapshot`, the contract's
+//! minimal view, with failure modes), a recording fake Disconnector, and a fresh registry
+//! database per test.
 
 #![allow(dead_code)]
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::extract::{Query, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use netportal_core::Db;
-use netportal_core::config::{Policies, Policy, Secret};
+use netportal_core::config::{DirectorySettings, Policies, Policy, Secret};
 use netportal_core::registry::{self, RadiusSession};
-use netportal_offboard::directory::UsersApi;
+use netportal_offboard::directory::DirectoryClient;
 use netportal_offboard::disconnect::{DisconnectResult, Disconnector};
 use serde_json::{Value, json};
 use sqlx::{Connection, Executor, PgConnection};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 pub const TOKEN: &str = "reader-token-0123456789";
+/// The consumers' limit in these tests.
+pub const MAX_AGE: Duration = Duration::from_secs(300);
 
-/// Changes a page's JSON before it is sent: (page number, body).
-pub type Tweak = Arc<dyn Fn(u32, &mut Value) + Send + Sync>;
+/// Changes the snapshot's JSON before it is sent.
+pub type Tweak = Arc<dyn Fn(&mut Value) + Send + Sync>;
 
 #[derive(Default)]
-pub struct IdpState {
-    pub users: Vec<Value>,
-    pub page_size: usize,
+pub struct DirectoryState {
+    pub people: Vec<Value>,
     pub fail: Option<u16>,
     pub delay: Option<Duration>,
     pub content_type: Option<&'static str>,
     pub raw: Option<String>,
     pub tweak: Option<Tweak>,
-    /// (query parameters, whether the bearer token was right)
-    pub requests: Vec<(HashMap<String, String>, bool)>,
+    /// whether the bearer token was right, per request
+    pub requests: Vec<bool>,
 }
 
-pub struct FakeIdp {
-    /// the API base, as `NETPORTAL_AUTHENTIK_API`
-    pub api: String,
-    pub state: Arc<Mutex<IdpState>>,
+pub struct FakeDirectory {
+    /// the service's base URL, as `NETPORTAL_DIRECTORY_URL`
+    pub url: String,
+    pub state: Arc<Mutex<DirectoryState>>,
 }
 
-pub fn user(uid: &str, active: bool, groups: &[&str]) -> Value {
-    json!({"pk": 1, "username": uid, "uid": uid, "is_active": active,
-           "groups_obj": groups.iter().map(|g| json!({"pk": g, "name": g})).collect::<Vec<_>>()})
+/// A person of the minimal view.
+pub fn person(id: &str, active: bool, groups: &[&str]) -> Value {
+    json!({"id": id, "username": id, "active": active, "groups": groups})
 }
 
-impl FakeIdp {
-    pub async fn start(users: Vec<Value>) -> FakeIdp {
-        let state = Arc::new(Mutex::new(IdpState { users, page_size: 100, ..IdpState::default() }));
+/// An RFC 3339 time `offset_s` from now.
+pub fn now_plus(offset_s: i64) -> String {
+    (OffsetDateTime::now_utc() + time::Duration::seconds(offset_s)).format(&Rfc3339).expect("format")
+}
+
+impl FakeDirectory {
+    pub async fn start(people: Vec<Value>) -> FakeDirectory {
+        let state = Arc::new(Mutex::new(DirectoryState { people, ..DirectoryState::default() }));
         let app = axum::Router::new()
-            .route("/api/v3/core/users/", get(users_api))
-            .route(
-                "/api/v3/redirect/core/users/",
-                get(|| async { (StatusCode::FOUND, [(header::LOCATION, "/login")]) }),
-            )
+            .route("/v1/snapshot", get(snapshot))
+            .route("/redirect/v1/snapshot", get(|| async { (StatusCode::FOUND, [(header::LOCATION, "/login")]) }))
             .with_state(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("address");
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        FakeIdp { api: format!("http://{addr}/api/v3"), state }
+        FakeDirectory { url: format!("http://{addr}"), state }
     }
 
-    pub fn with<R>(&self, f: impl FnOnce(&mut IdpState) -> R) -> R {
+    pub fn with<R>(&self, f: impl FnOnce(&mut DirectoryState) -> R) -> R {
         f(&mut self.state.lock().expect("state"))
     }
 
-    pub fn client(&self) -> UsersApi {
+    pub fn settings(&self, url: &str, token: &str) -> DirectorySettings {
+        DirectorySettings { url: url.to_string(), token: Secret::new(token.to_string()), max_age: MAX_AGE }
+    }
+
+    pub fn client(&self) -> DirectoryClient {
         self.client_with(TOKEN, Duration::from_secs(5))
     }
 
-    pub fn client_with(&self, token: &str, timeout: Duration) -> UsersApi {
-        UsersApi::new(&self.api, Secret::new(token.to_string()), timeout).expect("client")
+    pub fn client_with(&self, token: &str, timeout: Duration) -> DirectoryClient {
+        DirectoryClient::new(&self.settings(&self.url, token), timeout).expect("client")
     }
 
-    pub fn requests(&self) -> Vec<(HashMap<String, String>, bool)> {
+    pub fn requests(&self) -> Vec<bool> {
         self.with(|s| s.requests.clone())
     }
 }
 
-async fn users_api(
-    State(state): State<Arc<Mutex<IdpState>>>,
-    Query(query): Query<HashMap<String, String>>,
-    headers: HeaderMap,
-) -> Response {
+async fn snapshot(State(state): State<Arc<Mutex<DirectoryState>>>, headers: HeaderMap) -> Response {
     let authorized =
         headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) == Some(&format!("Bearer {TOKEN}"));
     let (delay, answer) = {
         let mut st = state.lock().expect("state");
-        st.requests.push((query.clone(), authorized));
-        (st.delay, answer(&st, &query, authorized))
+        st.requests.push(authorized);
+        (st.delay, answer(&st, authorized))
     };
     if let Some(delay) = delay {
         tokio::time::sleep(delay).await;
@@ -103,31 +107,22 @@ async fn users_api(
     answer
 }
 
-fn answer(st: &IdpState, query: &HashMap<String, String>, authorized: bool) -> Response {
+fn answer(st: &DirectoryState, authorized: bool) -> Response {
     if !authorized {
-        return (StatusCode::FORBIDDEN, axum::Json(json!({"detail": "no"}))).into_response();
+        return (StatusCode::UNAUTHORIZED, axum::Json(json!({"error": "unauthorized"}))).into_response();
     }
     if let Some(status) = st.fail {
         let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-        return (status, axum::Json(json!({"detail": "failing on purpose"}))).into_response();
+        return (status, axum::Json(json!({"error": "failing on purpose"}))).into_response();
     }
     let content_type = st.content_type.unwrap_or("application/json");
     if let Some(raw) = &st.raw {
         return ([(header::CONTENT_TYPE, content_type)], raw.clone()).into_response();
     }
-    let page: u32 = query.get("page").and_then(|p| p.parse().ok()).unwrap_or(1);
-    let size = st.page_size.max(1);
-    let pages = st.users.len().div_ceil(size).max(1) as u32;
-    let start = ((page.saturating_sub(1)) as usize * size).min(st.users.len());
-    let end = (start + size).min(st.users.len());
-    let mut body = json!({
-        "pagination": {"next": if page < pages { page + 1 } else { 0 }, "previous": page.saturating_sub(1),
-                       "count": st.users.len(), "current": page, "total_pages": pages,
-                       "start_index": start + 1, "end_index": end},
-        "results": st.users[start..end],
-    });
+    let mut body = json!({"schema": 1, "generated_at": now_plus(-5), "provider": "fake", "complete": true,
+                          "groups": [], "people": st.people});
     if let Some(tweak) = &st.tweak {
-        tweak(page, &mut body);
+        tweak(&mut body);
     }
     ([(header::CONTENT_TYPE, content_type)], body.to_string()).into_response()
 }

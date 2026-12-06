@@ -32,7 +32,18 @@ fn test_usage_errors_exit_2() {
     assert_eq!(netportal(&["job"], &[]).status.code(), Some(2));
     // --allow-mass is one round only (security review M1)
     assert_eq!(netportal(&["offboard", "--allow-mass", "--every", "900"], &[]).status.code(), Some(2));
+    assert_eq!(netportal(&["replace-subjects"], &[]).status.code(), Some(2)); // at least one pair
     assert_eq!(netportal(&["--help"], &[]).status.code(), Some(0));
+}
+
+#[test]
+fn test_replace_subjects_wants_pairs() {
+    let vars = [("NETPORTAL_DATABASE_URL", "postgresql://u:p@127.0.0.1:9/n")];
+    let out = netportal(&["replace-subjects", "old-only"], &vars);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(text(&out.stderr).trim(), "netportal: replace-subjects: \"old-only\" is not OLD=NEW");
+    let out = netportal(&["replace-subjects", "a=b"], &[]);
+    assert_eq!(text(&out.stderr).trim(), "netportal: replace-subjects: missing setting NETPORTAL_DATABASE_URL");
 }
 
 #[test]
@@ -50,8 +61,8 @@ fn test_missing_settings_exit_1_with_the_name() {
 }
 
 #[test]
-fn test_offboard_without_the_users_api_is_switched_off() {
-    // No NETPORTAL_AUTHENTIK_API / _TOKEN: one round reads, changes and records nothing and
+fn test_offboard_without_the_directory_is_switched_off() {
+    // No NETPORTAL_DIRECTORY_URL / _TOKEN: one round reads, changes and records nothing and
     // exits 0 (`--every` would loop forever, so only the single round is run here).
     let vars = [("NETPORTAL_DATABASE_URL", "postgresql://x/y"), ("NETPORTAL_POLICIES", "residents=30:residents")];
     let out = netportal(&["offboard"], &vars);
@@ -121,7 +132,7 @@ fn serve_vars(extra: &[(&'static str, &'static str)]) -> Vec<(&'static str, &'st
         ("NETPORTAL_RADIUS_SERVER_NAME", "radius.example.org"),
         ("NETPORTAL_DATABASE_URL", "postgresql://nobody:pw-secret@127.0.0.1:1/none"),
         ("NETPORTAL_SESSION_SECRET", "a-session-secret-of-at-least-32-bytes"),
-        ("NETPORTAL_OIDC_ISSUER", "http://127.0.0.1:1/application/o/netportal/"),
+        ("NETPORTAL_OIDC_ISSUER", "http://127.0.0.1:1/auth/v1/"),
         ("NETPORTAL_OIDC_CLIENT_ID", "netportal"),
         ("NETPORTAL_OIDC_CLIENT_SECRET", "s"),
         ("NETPORTAL_POLICIES", "residents=30:residents"),

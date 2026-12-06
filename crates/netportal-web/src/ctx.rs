@@ -5,7 +5,7 @@
 //!
 //! Admin rights are a value, not a flag: a [`User`] says only whether the registry lists the
 //! person as admin (the admin link); admin powers need an [`Admin`], which only the live check
-//! with Authentik makes ([`Ctx::need_admin`], [`Ctx::api_admin`], [`Ctx::admin_for`]; the admin
+//! with the directory makes ([`Ctx::need_admin`], [`Ctx::api_admin`], [`Ctx::admin_for`]; the admin
 //! routes get theirs from the router's gate, [`crate::pipeline::admin_gate`]). Its field is
 //! private, so no handler can make one without the check.
 
@@ -39,12 +39,14 @@ pub struct User {
     pub username: String,
     pub name: String,
     /// the registry lists the person as admin (from the login's groups and the offboarding
-    /// round): shows the admin link and makes the admin checks ask Authentik; it grants nothing
+    /// round): shows the admin link and makes the admin checks ask the directory; it grants nothing
     /// by itself (an [`Admin`] does)
     pub listed_admin: bool,
+    /// when the session began (`None` where nothing is checked: error pages)
+    pub login_at: Option<time::OffsetDateTime>,
 }
 
-/// The admin right of this request's login, confirmed by Authentik now ([`crate::rights`]).
+/// The admin right of this request's login, confirmed by the directory now ([`crate::rights`]).
 /// Only the checks of [`Ctx`] make one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Admin {
@@ -172,6 +174,7 @@ impl Ctx {
                 username: login.username,
                 name: login.name,
                 listed_admin: state.is_admin,
+                login_at: Some(state.login_at),
             })),
             None => {
                 self.session().end_login();
@@ -197,8 +200,8 @@ impl Ctx {
     }
 
     /// An admin page: the login ([`Ctx::need_user`]), then the admin right checked live: 403 for
-    /// a person the registry does not list as admin or whose right Authentik no longer confirms
-    /// (the flag is cleared and their sessions end), 503 when Authentik cannot be asked.
+    /// a person the registry does not list as admin or whose right the directory no longer confirms
+    /// (the flag is cleared and their sessions end), 503 when the directory cannot be asked.
     pub async fn need_admin(&self, app: &App, db: &mut Db) -> Result<Admin, Reject> {
         let user = self.need_user(db).await?;
         self.verify_admin(app, Some(db), user).await
@@ -214,7 +217,7 @@ impl Ctx {
     /// The admin routes' gate ([`crate::pipeline::admin_gate`]): [`Ctx::need_admin`] for a page,
     /// [`Ctx::api_admin`] for the JSON API, with the registry connection held only for the login
     /// (none at all for a session without one: the login or 401 at once, as [`crate::web::Reg`]
-    /// answers), not while Authentik is asked.
+    /// answers), not while the directory is asked.
     pub async fn gate_admin(&self, app: &App) -> Result<Admin, Reject> {
         let json = self.wants_json();
         if self.session().login.is_none() {
@@ -235,8 +238,8 @@ impl Ctx {
     /// Where admin rights widen what a route shows or allows (another person's device, the admin
     /// view of one): `None` for a person the registry does not list as admin (no question
     /// asked); else the live check: `Some(Admin)`, or refused when the right is gone (as
-    /// [`Ctx::need_admin`]). When Authentik cannot be asked: 503 if the route needs the right
-    /// (`required`), else `None` (the resident's view: resident pages work without Authentik).
+    /// [`Ctx::need_admin`]). When the directory cannot be asked: 503 if the route needs the right
+    /// (`required`), else `None` (the resident's view: resident pages work without the directory).
     pub async fn admin_for(
         &self,
         app: &App,
@@ -254,14 +257,14 @@ impl Ctx {
         }
     }
 
-    /// The one place an [`Admin`] is made: the registry lists the person as admin and Authentik
+    /// The one place an [`Admin`] is made: the registry lists the person as admin and the directory
     /// confirms it now. When it does not, the flag is cleared (over `db`, or a connection of the
     /// pool) and the person's sessions end.
     async fn verify_admin(&self, app: &App, db: Option<&mut Db>, user: User) -> Result<Admin, Reject> {
         if !user.listed_admin {
             return Err(Reject::forbidden());
         }
-        match app.admin_check.verify(&user.sub).await {
+        match app.admin_check.verify(&user.sub, user.login_at).await {
             Verdict::Admin => Ok(Admin { user }),
             Verdict::NotAdmin => {
                 match db {
@@ -274,7 +277,7 @@ impl Ctx {
         }
     }
 
-    /// Authentik no longer confirms the right: the registry's flag goes (which ends every portal
+    /// The directory no longer confirms the right: the registry's flag goes (which ends every portal
     /// session of the person), this request's login too.
     async fn right_gone(&self, db: &mut Db, user: &User) -> Result<(), Reject> {
         registry::set_admin(db, &user.sub, false).await?;
@@ -282,7 +285,7 @@ impl Ctx {
         self.session().end_login();
         tracing::info!(
             target: LOG,
-            "{} is no longer an admin in Authentik: admin flag cleared, portal sessions ended",
+            "{} is no longer an admin in the directory: admin flag cleared, portal sessions ended",
             user.sub
         );
         Ok(())

@@ -59,7 +59,7 @@ three containers keep one image.
 | X.509, EC keys, PKCS#12 | `openssl` (bindings) | the Python version uses OpenSSL too (`cryptography`), so the legacy PKCS#12 formats (3DES/SHA-1 for Apple, unencrypted with a MAC for Android) come out the same, without the openssl CLI; no own crypto |
 | Apple profiles | `plist` | XML plists |
 | XML (Passpoint, eap-config) | `quick-xml` | writer with escaping |
-| HTTP client | `reqwest` (rustls) | Authentik, Prometheus, Loki |
+| HTTP client | `reqwest` (rustls) | the OIDC provider, the house directory, Prometheus, Loki |
 | Metrics | `prometheus-client` | the same text format |
 | Tokens, CSRF, hashes | `rand`, `sha2`, `hmac`, `subtle` | constant-time comparisons |
 | Session cookie | `axum-extra` private (encrypted and signed) cookies | stateless like Flask's, the same limits (INVENTORY 4.1) |

@@ -64,7 +64,7 @@ quick-xml = "0.42"
 # the home devices' Wi-Fi keys as QR codes (inline SVG; no image features)
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 
-# HTTP client (Authentik, Prometheus, Loki)
+# HTTP client (the OIDC provider, the house directory, Prometheus, Loki)
 reqwest = { version = "0.13", features = ["json", "query", "form"] }
 
 # the discovery proxy: mDNS/DNS-SD on the wire (parsing and serialising only, no resolver), raw

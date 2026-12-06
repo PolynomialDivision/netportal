@@ -253,6 +253,13 @@ pub struct PersonState {
     pub is_admin: bool,
 }
 
+/// A live portal session's person: [`PersonState`] and when the session began (the login).
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct SessionRights {
+    pub is_admin: bool,
+    pub login_at: OffsetDateTime,
+}
+
 /// A RADIUS session of a device: where a Disconnect-Request goes (the access point or switch,
 /// the MAC as it sent it, the outer identity when known).
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
@@ -320,7 +327,7 @@ pub async fn upsert_person(db: &mut Db, sub: &str, username: &str, display_name:
 
 /// Whether the person is in the admin groups now (the offboarding round from the directory, the
 /// portal's live check). Losing the right also ends every portal session of the person
-/// ([`end_sessions`]): the next page logs in again and gets the groups from Authentik. Returns
+/// ([`end_sessions`]): the next page logs in again and gets the groups from the provider. Returns
 /// whether the right was taken away now.
 pub async fn set_admin(db: &mut Db, sub: &str, is_admin: bool) -> Result<bool> {
     let lost: Option<bool> = sqlx::query_scalar(
@@ -475,9 +482,9 @@ pub async fn start_session(db: &mut Db, sub: &str) -> Result<String> {
 /// The rights of the person while this portal session of theirs lives (not ended, younger than
 /// [`SESSION_LIFETIME`], the person not offboarded), else `None`. Asked on every request that
 /// needs a login (one query): rights come from here, not from the cookie.
-pub async fn session_rights(db: &mut Db, session_id: &str, sub: &str) -> Result<Option<PersonState>> {
+pub async fn session_rights(db: &mut Db, session_id: &str, sub: &str) -> Result<Option<SessionRights>> {
     Ok(sqlx::query_as(
-        "SELECT p.is_admin FROM web_session s JOIN person p ON p.sub = s.sub
+        "SELECT p.is_admin, s.created_at AS login_at FROM web_session s JOIN person p ON p.sub = s.sub
          WHERE s.id_hash = $1 AND s.sub = $2 AND s.ended_at IS NULL AND p.offboarded_at IS NULL
            AND s.created_at > now() - make_interval(secs => $3)",
     )
@@ -524,6 +531,87 @@ pub async fn offboard_person(db: &mut Db, sub: &str) -> Result<()> {
         .await?;
     end_sessions(db, sub).await?;
     Ok(())
+}
+
+/// One person moved by [`replace_subjects`], with what they own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Replaced {
+    pub old: String,
+    pub new: String,
+    /// devices, revoked ones included
+    pub devices: i64,
+    /// app grants (Let's Wi-Fi), revoked ones included
+    pub grants: i64,
+}
+
+/// Give people new OIDC subjects (`(old, new)` pairs; a new identity provider): each person row
+/// is copied under the new subject and every column that references `person(sub)` (found in the
+/// catalogue, so a later table is included) and the audit's actor follow; the old row goes. The
+/// person's portal sessions end (they log in again); `absent_since` is cleared. Devices,
+/// certificates, app grants and shares stay as they are. Refused before anything changes: an
+/// old subject that is not in the registry, a new one that is (also as another pair's old one),
+/// a subject twice, an empty one. Leaves the transaction open: the caller commits all or nothing.
+pub async fn replace_subjects(db: &mut Db, pairs: &[(String, String)]) -> Result<Vec<Replaced>> {
+    let invalid = |m: String| Err(RegistryError::Invalid(m));
+    let mut seen = BTreeSet::new();
+    for (old, new) in pairs {
+        if old.is_empty() || new.is_empty() {
+            return invalid("an empty subject".into());
+        }
+        for sub in [old, new] {
+            if !seen.insert(sub.as_str()) {
+                return invalid(format!("{sub} is named twice"));
+            }
+        }
+    }
+    let conn = db.tx().await?;
+    for (old, new) in pairs {
+        let known: Vec<String> = sqlx::query_scalar("SELECT sub FROM person WHERE sub = ANY($1)")
+            .bind(vec![old.as_str(), new.as_str()])
+            .fetch_all(&mut *conn)
+            .await?;
+        if known.contains(new) {
+            return invalid(format!("{new} is in the registry already"));
+        }
+        if !known.contains(old) {
+            return invalid(format!("{old} is not in the registry"));
+        }
+    }
+    // single-column foreign keys to person(sub): UPDATE <table> SET <col> = $1 WHERE <col> = $2
+    let follow: Vec<String> = sqlx::query_scalar(
+        "SELECT format('UPDATE %s SET %I = $1 WHERE %I = $2', c.conrelid::regclass, a.attname, a.attname)
+         FROM pg_constraint c JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = c.conkey[1]
+         WHERE c.contype = 'f' AND c.confrelid = 'person'::regclass AND cardinality(c.conkey) = 1
+         ORDER BY 1",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut replaced = Vec::with_capacity(pairs.len());
+    for (old, new) in pairs {
+        let (devices, grants): (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM device WHERE owner = $1), (SELECT count(*) FROM oauth_grant WHERE owner = $1)",
+        )
+        .bind(old)
+        .fetch_one(&mut *conn)
+        .await?;
+        sqlx::query("DELETE FROM web_session WHERE sub = $1").bind(old).execute(&mut *conn).await?;
+        sqlx::query(
+            "INSERT INTO person SELECT (jsonb_populate_record(NULL::person,
+                 to_jsonb(p) || jsonb_build_object('sub', $2::text, 'absent_since', NULL))).*
+             FROM person p WHERE p.sub = $1",
+        )
+        .bind(old)
+        .bind(new)
+        .execute(&mut *conn)
+        .await?;
+        for statement in &follow {
+            sqlx::query(sqlx::AssertSqlSafe(statement.clone())).bind(new).bind(old).execute(&mut *conn).await?;
+        }
+        sqlx::query("UPDATE audit SET actor = $1 WHERE actor = $2").bind(new).bind(old).execute(&mut *conn).await?;
+        sqlx::query("DELETE FROM person WHERE sub = $1").bind(old).execute(&mut *conn).await?;
+        replaced.push(Replaced { old: old.clone(), new: new.clone(), devices, grants });
+    }
+    Ok(replaced)
 }
 
 // --- devices ---------------------------------------------------------------------------------------

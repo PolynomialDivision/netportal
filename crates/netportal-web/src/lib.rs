@@ -6,8 +6,8 @@
 //! - [`pipeline`]: the request pipeline (session, CSRF, errors, security headers);
 //! - [`server`]: the connections (header read timeout, graceful shutdown);
 //! - [`session`], [`ctx`], [`clock`]: the session cookie, the request context, the clock;
-//! - [`rights`]: the live check of admin rights with Authentik;
-//! - [`login`], [`oidc`]: the login with Authentik;
+//! - [`rights`]: the check of admin rights against the house directory;
+//! - [`login`], [`oidc`]: the login (OpenID Connect);
 //! - [`dashboard`], [`devices`], [`letswifi`], [`ops`], [`static_files`]: the handlers;
 //! - [`home`], [`qr`]: the home devices (house-infra docs/IOT-ACCESS.md 6.6) and their keys' QR codes;
 //! - [`limits`]: devices and certificates per person;

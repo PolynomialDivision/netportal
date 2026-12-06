@@ -1,6 +1,6 @@
 [package]
 name = "netportal-offboard"
-description = "Offboarding: reconcile the registry with Authentik (offboarding.py)"
+description = "Offboarding: reconcile the registry with the house directory (offboarding.py)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

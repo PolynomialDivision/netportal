@@ -21,7 +21,7 @@
 //!    (`/oauth/token`, `/api/eap-config/`, discovery, `/healthz`, static files) have no session
 //!    and no cookie;
 //! 6. on the admin routes ([`Gate::Admin`]) [`pipeline::admin_gate`]: the login and the admin right
-//!    checked live with Authentik ([`crate::rights`]) before the handler, which takes the
+//!    checked against the house directory ([`crate::rights`]) before the handler, which takes the
 //!    [`crate::ctx::Admin`] it leaves; routes where admin rights widen what a user sees or does
 //!    ([`Gate::AdminWidens`]) check them in the handler ([`crate::ctx::Ctx::admin_for`]);
 //! 7. the handler: a registry connection from the process's pool ([`App::registry`], [`Reg`])
@@ -114,7 +114,7 @@ pub struct AppInner {
     pub telemetry: Telemetry,
     pub metrics: Metrics,
     pub disconnector: RadiusDisconnector,
-    /// the live check of admin rights
+    /// the check of admin rights against the house directory
     pub admin_check: AdminCheck,
     pub clock: Clock,
     /// the house's days (`NETPORTAL_TIMEZONE`)
@@ -191,8 +191,7 @@ impl App {
         if !admin_check.enabled() {
             tracing::warn!(
                 target: LOG,
-                "admin rights cannot be checked with Authentik (NETPORTAL_AUTHENTIK_API or NETPORTAL_AUTHENTIK_TOKEN \
-                 is not set): every admin request is refused"
+                "admin rights cannot be checked (NETPORTAL_DIRECTORY_URL is not set): every admin request is refused"
             );
         }
         let pool = Pool::new(
@@ -379,7 +378,7 @@ impl FromRequestParts<App> for Reg {
 /// Who a route is for: the route table's second column. The router puts the browser pipeline in
 /// front of every route but the machine ones, and the admin gate in front of the admin routes;
 /// `tests/rights.rs` walks the table ([`routes`]) and checks that every [`Gate::Admin`] and
-/// [`Gate::AdminWidens`] route refuses a login whose admin right Authentik no longer confirms.
+/// [`Gate::AdminWidens`] route refuses a login whose admin right the directory no longer confirms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Gate {
     /// no session, no cookie (the apps' endpoints, discovery, `/healthz`, static files)
@@ -533,6 +532,9 @@ pub async fn serve(settings: PortalSettings, bind: &str) -> anyhow::Result<()> {
     tracing::info!(target: LOG, "schema ready (version {})", report.version.unwrap_or_default());
     let telemetry = Telemetry::from_settings(&settings).map_err(|e| anyhow::anyhow!("telemetry: {e}"))?;
     let app = App::new(settings, telemetry, clock::system())?;
+    // the directory's snapshot for the admin check, kept fresh in the background
+    let poll = app.clone();
+    tokio::spawn(async move { poll.admin_check.poll().await });
     let listener =
         tokio::net::TcpListener::bind(addr).await.map_err(|e| anyhow::anyhow!("cannot listen on {addr}: {e}"))?;
     let metrics_listener = match metrics_addr {

@@ -312,7 +312,7 @@ Scheduler with per-job advisory locks, the extended `job` table and `/metrics` t
 | unifi_events | 2 min | reads Loki `{application="unifi_system_log"}` from the cursor (minus 15 min overlap after a run that read to its end; exactly from it after one that stopped while paging), maps CLIENT_DEVICES connect/disconnect/roam to `connection_event` (dedup), resolves device by window; commits every 100 rows |
 | incidents | 2 min | evaluates the incident signals from Prometheus over the last 15 min, opens/closes `incident` rows idempotently |
 | rollup | 30 min | (re)computes device_day/ap_day for today and yesterday, and fills missing days back to the Prometheus horizon (bounded per run); a minute is a device's inside its window `[first_seen, window_end]` as registry.device_windows gives it (the view's rule, the same the pages use) |
-| prune | daily | the retention above (also when Authentik is down), in committed batches |
+| prune | daily | the retention above (also when the house directory is down), in committed batches |
 
 The overlap: Loki keeps an entry under its own (the controller's) time. unpoller pushes every
 2 minutes what is newer than its previous push and, after an outage longer than 4 intervals,
@@ -327,7 +327,7 @@ Every job runs with statement_timeout 120 s and lock_timeout 5 s; the events job
 briefly.
 
 Networks: `netaccess-internal` (DB) and `metrics-netaccess` (Prometheus; Loki joins it too).
-No Authentik, DAE or CA secrets.
+No directory token, DAE or CA secrets.
 
 ## API (additive; old fields kept)
 

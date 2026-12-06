@@ -3,9 +3,11 @@
 //! - `serve [--bind ADDR]`   the portal (replaces gunicorn; migrates the registry at start;
 //!   the address defaults to `NETPORTAL_LISTEN`, else `0.0.0.0:8080`)
 //! - `init-db`               create or upgrade the schema and seed the policies
-//! - `offboard [--every N] [--allow-mass]`  reconcile with Authentik once, or every N seconds
-//!   (the sidecar, with the Disconnect reconciliation every `NETPORTAL_DISCONNECT_RECHECK_S`);
-//!   `--allow-mass`: one round past the mass-removal hold
+//! - `offboard [--every N] [--allow-mass]`  reconcile with the house directory once, or every N
+//!   seconds (the sidecar, with the Disconnect reconciliation every
+//!   `NETPORTAL_DISCONNECT_RECHECK_S`); `--allow-mass`: one round past the mass-removal hold
+//! - `replace-subjects OLD=NEW...`  give people new OIDC subjects, keeping their devices (all or
+//!   nothing; the offboarding stopped: docs/SUBJECTS.md)
 //! - `collect [--once] [--jobs a,b]`  the collector, forever or every selected job once
 //! - `job NAME`              one collector job once (unifi_events, incidents, rollup, prune)
 //! - `pki --out DIR [--name NAME] --server-name FQDN`  the CA ceremony (on an admin's machine)
@@ -44,8 +46,8 @@ enum Command {
     },
     /// Create or upgrade the schema, apply the radius role's rights, seed the policies
     InitDb,
-    /// Reconcile the registry with Authentik once, or forever (then also the Disconnect
-    /// reconciliation)
+    /// Reconcile the registry with the house directory once, or forever (then also the
+    /// Disconnect reconciliation)
     Offboard {
         /// seconds between rounds; 0: one round
         #[arg(long, default_value_t = 0)]
@@ -54,6 +56,13 @@ enum Command {
         /// mass removal, no second round (after checking the directory)
         #[arg(long, conflicts_with = "every")]
         allow_mass: bool,
+    },
+    /// Give people new OIDC subjects, keeping their devices, certificates and grants: all pairs
+    /// or none (stop the offboarding first; docs/SUBJECTS.md)
+    ReplaceSubjects {
+        /// the old and the new subject of one person
+        #[arg(required = true, value_name = "OLD=NEW")]
+        pairs: Vec<String>,
     },
     /// The collector: every selected job forever, or once
     Collect {
@@ -123,6 +132,7 @@ impl Command {
             Command::Serve { .. } => "serve",
             Command::InitDb => "init-db",
             Command::Offboard { .. } => "offboard",
+            Command::ReplaceSubjects { .. } => "replace-subjects",
             Command::Collect { .. } => "collect",
             Command::Job { .. } => "job",
             Command::Iot { .. } => "iot",
@@ -145,6 +155,23 @@ async fn init_db() -> anyhow::Result<i32> {
     Ok(0)
 }
 
+async fn replace_subjects(args: &[String]) -> anyhow::Result<i32> {
+    let mut pairs = Vec::with_capacity(args.len());
+    for arg in args {
+        match arg.split_once('=').map(|(old, new)| (old.trim(), new.trim())) {
+            Some((old, new)) if !old.is_empty() && !new.is_empty() => pairs.push((old.to_string(), new.to_string())),
+            _ => anyhow::bail!("{arg:?} is not OLD=NEW"),
+        }
+    }
+    let url = netportal_core::config::database_url(&netportal_core::config::ProcessEnv)?;
+    let replaced = netportal_offboard::offboarding::replace_subjects(url.expose(), &pairs).await?;
+    for r in &replaced {
+        println!("{} -> {}: {} device(s), {} app grant(s)", r.old, r.new, r.devices, r.grants);
+    }
+    println!("replaced {} subject(s)", replaced.len());
+    Ok(0)
+}
+
 async fn run(command: &Command) -> anyhow::Result<i32> {
     match command {
         Command::Serve { bind } => {
@@ -158,6 +185,7 @@ async fn run(command: &Command) -> anyhow::Result<i32> {
             let settings = OffboardSettings::load()?;
             Ok(netportal_offboard::offboarding::run(&settings, *every, *allow_mass).await?)
         }
+        Command::ReplaceSubjects { pairs } => replace_subjects(pairs).await,
         Command::Collect { once, jobs } => {
             let settings = CollectSettings::load()?;
             Ok(netportal_collect::scheduler::run(&settings, *once, jobs).await?)

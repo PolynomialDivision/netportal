@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Integration test of the whole Wi-Fi path on local Docker (nothing leaves this machine):
 #   PostgreSQL (registry) + FreeRADIUS (radius/, the production configuration) + a second
-#   FreeRADIUS as the access point's Disconnect receiver + mock Authentik (OIDC, users API) +
+#   FreeRADIUS as the access point's Disconnect receiver + a mock OIDC provider and directory +
 #   the netportal binary (`serve`) on the host; tests/integration/e2e.py plays residents, apps
 #   and admins, and eapol_test plays the access point.
 #
@@ -15,7 +15,7 @@
 #   access point   10.199.0.11: FreeRADIUS with fake-nas (the Disconnect receiver, RFC 5176) and
 #                  radclient (accounting); eapol_test runs in throwaway containers at 10.199.0.20
 #                  (client/Dockerfile)
-#   mock Authentik 127.0.0.1:19000 (mock_authentik.py)
+#   mock provider  127.0.0.1:19000 (mock_provider.py: OIDC and the directory's snapshot)
 #   portal         127.0.0.1:18080, /metrics on 127.0.0.1:18090 (NETPORTAL_METRICS_LISTEN)
 # Certificates: `$NETPORTAL_BIN pki` (the ceremony: the CAs the portal and FreeRADIUS use) and,
 # for the FreeRADIUS traps (unregistered, a foreign CA with the same names, root-signed),
@@ -81,19 +81,19 @@ sleep 1
 docker exec netportal-it-pg psql -q -U netportal -d netportal -c "CREATE ROLE radius LOGIN PASSWORD '$RADIUS_DB_PASS'" >/dev/null
 
 # --- identity provider and portal (the session secret: 32 bytes or more, the portal refuses less)
-python3 "$here/mock_authentik.py" --port 19000 --client-id netportal --client-secret it-oidc-secret &
+python3 "$here/mock_provider.py" --port 19000 --client-id netportal --client-secret it-oidc-secret &
 idp_pid=$!
 export NETPORTAL_BASE_URL=http://127.0.0.1:18080 NETPORTAL_REALM=example.org NETPORTAL_SSID=Tannhof \
   NETPORTAL_RADIUS_SERVER_NAME=radius.example.org NETPORTAL_DISPLAY_NAME=Tannhof \
   NETPORTAL_DATABASE_URL="postgresql://netportal:$PG_PASS@127.0.0.1:15432/netportal" \
   NETPORTAL_SESSION_SECRET=it-session-secret-of-at-least-32-bytes \
-  NETPORTAL_OIDC_ISSUER=http://127.0.0.1:19000/application/o/netportal/ \
+  NETPORTAL_OIDC_ISSUER=http://127.0.0.1:19000/auth/v1/ \
   NETPORTAL_OIDC_CLIENT_ID=netportal NETPORTAL_OIDC_CLIENT_SECRET=it-oidc-secret \
   NETPORTAL_POLICIES="residents=30:residents;guests=50:former-residents" NETPORTAL_ADMIN_GROUPS=it-admins \
   NETPORTAL_ROOT_CERT="$run/pki/root.pem" NETPORTAL_DEVICE_CA_CERT="$run/pki/device-ca.pem" \
   NETPORTAL_DEVICE_CA_KEY="$run/pki/device-ca.key" \
   NETPORTAL_DAE_SECRET=it-dae-secret \
-  NETPORTAL_AUTHENTIK_API=http://127.0.0.1:19000/api/v3 NETPORTAL_AUTHENTIK_TOKEN=mock-reader-token \
+  NETPORTAL_DIRECTORY_URL=http://127.0.0.1:19000 NETPORTAL_DIRECTORY_TOKEN=mock-directory-token \
   NETPORTAL_PASSPOINT=true NETPORTAL_ACCT_INTERIM_S=120 NETPORTAL_METRICS_LISTEN=127.0.0.1:18090
 NETPORTAL_LISTEN=127.0.0.1:18080 "$NETPORTAL_BIN" serve &
 portal_pid=$!

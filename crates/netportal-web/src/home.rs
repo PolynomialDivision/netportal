@@ -88,7 +88,7 @@ impl Role {
 /// The home device of this URL and what this person is to it, else 404 (an unknown or revoked
 /// device, a Wi-Fi device's id, a person the access view does not list). A listed admin's right
 /// is checked live; it is required unless a share lets the person see the device anyway (then
-/// Authentik being unreachable gives the sharee's view, not a 503).
+/// the directory being unreachable gives the sharee's view, not a 503).
 async fn reachable(app: &App, ctx: &Ctx, db: &mut Db, id: &str, user: &User) -> Result<(IotDevice, Role), Reject> {
     let id = device_id(id).ok_or_else(Reject::not_found)?;
     let dev = match iot::device(db, id).await? {

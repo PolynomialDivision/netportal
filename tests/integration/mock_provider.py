@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""Authentik as netportal sees it, for the integration test: OIDC provider (per-application
-issuer, RS256 ID tokens with nonce and groups, PKCE checked, client secret basic or post) and
-the users API (/api/v3/core/users/, uid = OIDC subject, groups_obj, is_active).
+"""The identity side as netportal sees it, for the integration test: an OIDC provider (issuer
+<base>/auth/v1/, RS256 ID tokens with nonce, `groups` only for the `groups` scope, PKCE checked,
+client secret basic or post) and the house directory's snapshot (GET /v1/snapshot, the
+contract's minimal view: id = OIDC subject, username, active, groups).
 
-    mock_authentik.py --port P --client-id netportal --client-secret S
+    mock_provider.py --port P --client-id netportal --client-secret S
     POST /_test/users [{"sub", "username", "name", "groups", "active"}...]   (first one logs in)
 """
 
 import argparse
 import base64
+import datetime
 import hashlib
 import json
 import secrets
@@ -24,15 +26,26 @@ def b64url(data):
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
 
 
+def snapshot(users, **fields):
+    """The directory's answer for these users (`fields` override the envelope)."""
+    now = datetime.datetime.now(datetime.timezone.utc)
+    body = {"schema": 1, "generated_at": now.isoformat().replace("+00:00", "Z"), "provider": "mock",
+            "complete": True, "groups": sorted({g for u in users for g in u["groups"]}),
+            "people": [{"id": u["sub"], "username": u["username"], "active": u.get("active", True),
+                        "groups": list(u["groups"])} for u in users]}
+    body.update(fields)
+    return body
+
+
 class State:
     def __init__(self, port, client_id, client_secret):
         self.base = "http://127.0.0.1:%d" % port
-        self.issuer = "%s/application/o/%s/" % (self.base, client_id)
+        self.issuer = self.base + "/auth/v1/"
         self.client_id, self.client_secret = client_id, client_secret
         self.key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         self.users = []
         self.codes = {}
-        self.api_token = "mock-reader-token"
+        self.directory_token = "mock-directory-token"
 
     def jwks(self):
         n = self.key.public_key().public_numbers()
@@ -40,11 +53,15 @@ class State:
                           "n": b64url(n.n.to_bytes((n.n.bit_length() + 7) // 8, "big")),
                           "e": b64url(n.e.to_bytes((n.e.bit_length() + 7) // 8, "big"))}]}
 
-    def id_token(self, user, nonce):
+    def id_token(self, user, nonce, scopes, omit=()):
         now = int(time.time())
         body = {"iss": self.issuer, "aud": self.client_id, "sub": user["sub"], "iat": now, "exp": now + 300,
                 "nonce": nonce, "preferred_username": user["username"], "name": user["name"],
                 "groups": user["groups"], "email": user["username"] + "@example.org"}
+        if "groups" not in scopes:
+            body.pop("groups")
+        for key in omit:
+            body.pop(key, None)
         head = b64url(json.dumps({"alg": "RS256", "typ": "JWT", "kid": "k1"}).encode())
         signing = head + "." + b64url(json.dumps(body).encode())
         return signing + "." + b64url(self.key.sign(signing.encode(), padding.PKCS1v15(), hashes.SHA256()))
@@ -68,36 +85,34 @@ def handler(st):
         def do_GET(self):
             url = urllib.parse.urlsplit(self.path)
             q = dict(urllib.parse.parse_qsl(url.query))
-            app = "/application/o/%s/" % st.client_id
-            if url.path == app + ".well-known/openid-configuration":
+            if url.path == "/auth/v1/.well-known/openid-configuration":
                 self.send(200, {
                     "issuer": st.issuer,
-                    "authorization_endpoint": st.base + "/application/o/authorize/",
-                    "token_endpoint": st.base + "/application/o/token/",
-                    "userinfo_endpoint": st.base + "/application/o/userinfo/",
-                    "jwks_uri": st.base + app + "jwks/",
+                    "authorization_endpoint": st.base + "/auth/v1/oidc/authorize",
+                    "token_endpoint": st.base + "/auth/v1/oidc/token",
+                    "userinfo_endpoint": st.base + "/auth/v1/oidc/userinfo",
+                    "jwks_uri": st.base + "/auth/v1/oidc/certs",
+                    "scopes_supported": ["openid", "profile", "email", "groups"],
                     "response_types_supported": ["code"], "subject_types_supported": ["public"],
                     "id_token_signing_alg_values_supported": ["RS256"],
                     "code_challenge_methods_supported": ["S256"],
                     "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post"]})
-            elif url.path == app + "jwks/":
+            elif url.path == "/auth/v1/oidc/certs":
                 self.send(200, st.jwks())
-            elif url.path == "/application/o/authorize/":
+            elif url.path == "/auth/v1/oidc/authorize":
                 if q.get("client_id") != st.client_id or not st.users or not q.get("nonce"):
                     self.send(400, {"error": "invalid_request"})
                     return
                 code = secrets.token_urlsafe(16)
                 st.codes[code] = {"user": dict(st.users[0]), "nonce": q["nonce"], "redirect_uri": q["redirect_uri"],
-                                  "challenge": q.get("code_challenge")}
+                                  "challenge": q.get("code_challenge"), "scopes": q.get("scope", "").split()}
                 target = q["redirect_uri"] + "?" + urllib.parse.urlencode({"code": code, "state": q.get("state", "")})
                 self.send(302, b"", "text/plain", {"Location": target})
-            elif url.path == "/api/v3/core/users/":
-                if self.headers.get("Authorization") != "Bearer " + st.api_token:
-                    self.send(403, {"detail": "no"})
+            elif url.path == "/v1/snapshot":
+                if self.headers.get("Authorization") != "Bearer " + st.directory_token:
+                    self.send(401, {"error": "unauthorized"})
                     return
-                results = [{"pk": i + 1, "username": u["username"], "uid": u["sub"], "is_active": u.get("active", True),
-                            "groups_obj": [{"name": g} for g in u["groups"]]} for i, u in enumerate(st.users)]
-                self.send(200, {"pagination": {"next": 0, "current": 1, "count": len(results)}, "results": results})
+                self.send(200, snapshot(st.users))
             else:
                 self.send(404, {"error": "not found"})
 
@@ -107,7 +122,7 @@ def handler(st):
                 st.users = json.loads(raw)
                 self.send(200, {"ok": True})
                 return
-            if self.path != "/application/o/token/":
+            if self.path != "/auth/v1/oidc/token":
                 self.send(404, {"error": "not found"})
                 return
             form = dict(urllib.parse.parse_qsl(raw.decode()))
@@ -128,8 +143,9 @@ def handler(st):
                 if b64url(hashlib.sha256(verifier.encode()).digest()) != entry["challenge"]:
                     self.send(400, {"error": "invalid_grant", "error_description": "pkce"})
                     return
+            token = st.id_token(entry["user"], entry["nonce"], entry["scopes"], entry["user"].get("omit") or ())
             self.send(200, {"access_token": secrets.token_urlsafe(16), "token_type": "Bearer", "expires_in": 300,
-                            "id_token": st.id_token(entry["user"], entry["nonce"])})
+                            "id_token": token})
 
     return H
 

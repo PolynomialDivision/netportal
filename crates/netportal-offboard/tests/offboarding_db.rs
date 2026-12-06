@@ -1,17 +1,17 @@
 //! The round against a real registry (INVENTORY 8.2, 8.1 guards, 7.1 Disconnect): the Python
 //! offboarding tests (test_units.PolicyTests, test_web.OffboardingAdminTests) and the
 //! contract suite's scenarios (tests/contract/test_offboarding.py) in process, with a fake
-//! users API and a recording Disconnector.
+//! house directory and a recording Disconnector. Also the one-time subject replacement.
 //!
 //! Needs `NETPORTAL_TEST_DATABASE_URL` (`eval "$(tools/test-db.sh)"`); skipped without it.
 
 mod common;
 
-use common::{Case, FakeDisconnector, FakeIdp, policies, user};
+use common::{Case, FakeDirectory, FakeDisconnector, now_plus, person, policies};
 use netportal_core::config::MassRemoval;
 use netportal_core::registry;
 use netportal_offboard::actions;
-use netportal_offboard::directory::{Directory, DirectoryUser};
+use netportal_offboard::directory::{Directory, Person};
 use netportal_offboard::disconnect::DisconnectResult;
 use netportal_offboard::offboarding::{self, LOCK_KEY, OffboardError, RoundOptions, RoundReport};
 use sqlx::{Connection, PgConnection};
@@ -27,12 +27,15 @@ fn at_once() -> RoundOptions {
     RoundOptions::new(MassRemoval::default(), true)
 }
 
-fn dir(users: &[(&str, bool, &[&str])]) -> Directory {
-    Directory::from_users(users.iter().map(|(uid, active, groups)| DirectoryUser {
-        uid: uid.to_string(),
-        active: *active,
-        groups: groups.iter().map(|g| g.to_string()).collect(),
-    }))
+fn dir(people: &[(&str, bool, &[&str])]) -> Directory {
+    Directory::new(
+        people.iter().map(|(id, active, groups)| Person {
+            id: id.to_string(),
+            active: *active,
+            groups: groups.iter().map(|g| g.to_string()).collect(),
+        }),
+        time::OffsetDateTime::now_utc(),
+    )
     .expect("directory")
 }
 
@@ -137,7 +140,7 @@ async fn test_run_sets_the_flag_per_person() {
 }
 
 #[tokio::test]
-async fn test_people_only_in_authentik_are_ignored() {
+async fn test_people_only_in_the_directory_are_ignored() {
     let admin = need_db!();
     let mut case = Case::new(&admin).await;
     case.person("known", false).await;
@@ -186,8 +189,8 @@ async fn test_guards_change_nothing() {
     let dev = case.device("p1", Some("192.0.2.11")).await;
     let before = snapshot(&mut case).await;
     let nas = FakeDisconnector::new(DisconnectResult::Ack);
-    let cases: [(&str, Directory); 3] = [
-        ("no users", dir(&[])),
+    // (an empty snapshot never reaches the round: the reader refuses it, tests/directory.rs)
+    let cases: [(&str, Directory); 2] = [
         ("nobody in a Wi-Fi group", dir(&[("p1", true, &["vpn-users"]), ("p2", false, &["residents"])])),
         ("none of the registry's people", dir(&[("other-1", true, &["residents"]), ("other-2", true, &["it-admins"])])),
     ];
@@ -201,21 +204,25 @@ async fn test_guards_change_nothing() {
 }
 
 #[tokio::test]
-async fn test_a_round_reads_the_api_and_records_the_job() {
+async fn test_a_round_reads_the_snapshot_and_records_the_job() {
     let admin = need_db!();
     let mut case = Case::new(&admin).await;
     case.person("stay", false).await;
     case.person("leave", false).await;
     let dev = case.device("leave", None).await;
-    let idp =
-        FakeIdp::start(vec![user("stay", true, &["residents"]), user("x", true, &[]), user("y", false, &[])]).await;
-    idp.with(|s| s.page_size = 1);
+    let directory = FakeDirectory::start(vec![
+        person("stay", true, &["residents"]),
+        person("x", true, &[]),
+        person("y", false, &[]),
+    ])
+    .await;
     let before = case.job().await.expect("seeded").last_success;
     let nas = FakeDisconnector::new(DisconnectResult::Ack);
-    let report = offboarding::round(&case.url, &idp.client(), &policies(), &nas, &at_once()).await.expect("round");
+    let report =
+        offboarding::round(&case.url, &directory.client(), &policies(), &nas, &at_once()).await.expect("round");
     assert_eq!((report.users, report.revoked), (3, 1));
     assert!(case.revoked(dev).await);
-    assert_eq!(idp.requests().len(), 3);
+    assert_eq!(directory.requests(), [true]);
     let job = case.job().await.expect("job");
     assert!(job.last_success > before);
     assert!(job.last_attempt.is_some() && job.last_error.is_none() && job.duration_s.is_some());
@@ -223,37 +230,41 @@ async fn test_a_round_reads_the_api_and_records_the_job() {
 }
 
 #[tokio::test]
-async fn test_api_failure_changes_nothing() {
+async fn test_an_unusable_snapshot_changes_nothing() {
     let admin = need_db!();
     let mut case = Case::new(&admin).await;
     case.person("p", false).await;
     case.person("q", false).await;
     let dev = case.device("p", None).await;
-    let idp = FakeIdp::start(vec![user("q", true, &["residents"])]).await; // p would be offboarded
+    // p would be offboarded by a usable snapshot
+    let directory = FakeDirectory::start(vec![person("q", true, &["residents"])]).await;
     let nas = FakeDisconnector::new(DisconnectResult::Ack);
     let success = case.job().await.expect("seeded").last_success;
     let before = snapshot(&mut case).await;
-    for (why, fail, size) in [("HTTP 500", Some(500), 100), ("a later page", None, 1)] {
-        idp.with(|s| {
+    type Tweak = fn(&mut serde_json::Value);
+    let cases: [(&str, Option<u16>, Tweak); 6] = [
+        ("HTTP 503", Some(503), |_| {}),
+        ("stale", None, |b| b["generated_at"] = serde_json::json!(now_plus(-3600))),
+        ("incomplete", None, |b| b["complete"] = serde_json::json!(false)),
+        ("unknown schema", None, |b| b["schema"] = serde_json::json!(2)),
+        ("empty", None, |b| b["people"] = serde_json::json!([])),
+        ("a person without groups", None, |b| {
+            if let Some(p) = b["people"][0].as_object_mut() {
+                p.remove("groups");
+            }
+        }),
+    ];
+    for (why, fail, tweak) in cases {
+        directory.with(|s| {
             s.fail = fail;
-            s.page_size = size;
-            s.tweak = if fail.is_none() {
-                Some(std::sync::Arc::new(|page, body| {
-                    if page == 2 {
-                        body["pagination"]["count"] = serde_json::json!(3);
-                    }
-                }))
-            } else {
-                None
-            };
-            s.users = vec![user("q", true, &["residents"]), user("z", true, &["residents"])];
+            s.tweak = Some(std::sync::Arc::new(tweak));
         });
-        let result = offboarding::round(&case.url, &idp.client(), &policies(), &nas, &at_once()).await;
+        let result = offboarding::round(&case.url, &directory.client(), &policies(), &nas, &at_once()).await;
         assert!(matches!(result, Err(OffboardError::Directory(_))), "{why}: {result:?}");
         assert_eq!(snapshot(&mut case).await, before, "{why}");
         let job = case.job().await.expect("job");
         assert_eq!(job.last_success, success, "{why}");
-        assert!(job.last_error.as_deref().is_some_and(|e| e.contains("users API") || e.contains("changed")), "{why}");
+        assert!(job.last_error.as_deref().is_some_and(|e| e.starts_with("directory:")), "{why}: {:?}", job.last_error);
     }
     assert!(!case.revoked(dev).await);
     assert!(nas.sent().is_empty());
@@ -265,7 +276,7 @@ async fn test_a_second_process_is_locked_out() {
     let mut case = Case::new(&admin).await;
     case.person("p", false).await;
     case.person("q", false).await;
-    let idp = FakeIdp::start(vec![user("q", true, &["residents"])]).await;
+    let directory = FakeDirectory::start(vec![person("q", true, &["residents"])]).await;
     let mut other = PgConnection::connect(&case.url).await.expect("connect");
     let held: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtext($1))")
         .bind(LOCK_KEY)
@@ -274,13 +285,13 @@ async fn test_a_second_process_is_locked_out() {
         .expect("lock");
     assert!(held);
     let nas = FakeDisconnector::new(DisconnectResult::Ack);
-    let result = offboarding::round(&case.url, &idp.client(), &policies(), &nas, &at_once()).await;
+    let result = offboarding::round(&case.url, &directory.client(), &policies(), &nas, &at_once()).await;
     assert!(matches!(result, Err(OffboardError::Locked("offboarding"))), "{result:?}");
-    assert!(idp.requests().is_empty());
+    assert!(directory.requests().is_empty());
     assert!(!case.offboarded("p").await);
     sqlx::query("SELECT pg_advisory_unlock(hashtext($1))").bind(LOCK_KEY).execute(&mut other).await.expect("unlock");
     // released: the next round runs (and releases the lock itself)
-    offboarding::round(&case.url, &idp.client(), &policies(), &nas, &at_once()).await.expect("round");
+    offboarding::round(&case.url, &directory.client(), &policies(), &nas, &at_once()).await.expect("round");
     assert!(case.offboarded("p").await);
     let free: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtext($1))")
         .bind(LOCK_KEY)
@@ -303,7 +314,7 @@ async fn test_two_rounds_before_a_removal() {
     let editing = case.device("editing", None).await;
     let keepers = [("k1", true, &["residents"][..]), ("k2", true, &["residents"][..])];
     let nas = FakeDisconnector::new(DisconnectResult::Ack);
-    // round 1: both are out of the groups (one leaves, one is being moved in Authentik): noted only
+    // round 1: both are out of the groups (one leaves, one is being moved in the directory): noted only
     let directory = dir(&[keepers[0], keepers[1]]);
     let first = offboarding::reconcile(&mut case.db, &directory, &policies(), &nas, &sidecar()).await.expect("round");
     assert_eq!((first.pending, first.offboarded, first.revoked), (2, 0, 0));
@@ -330,7 +341,7 @@ async fn test_two_rounds_before_a_removal() {
 
 #[tokio::test]
 async fn test_a_mass_removal_is_held_back() {
-    // the reviewer's case: a token that sees only one of five residents (consistent paging)
+    // the reviewer's case: a snapshot that lists only one of five residents
     let admin = need_db!();
     let mut case = Case::new(&admin).await;
     let subs = ["m0", "m1", "m2", "m3", "m4"];
@@ -381,10 +392,10 @@ async fn test_a_held_back_round_fails_the_job() {
         case.person(sub, false).await;
         case.device(sub, None).await;
     }
-    let idp = FakeIdp::start(vec![user("h0", true, &["residents"])]).await;
+    let directory = FakeDirectory::start(vec![person("h0", true, &["residents"])]).await;
     let success = case.job().await.expect("seeded").last_success;
     let nas = FakeDisconnector::new(DisconnectResult::Ack);
-    let result = offboarding::round(&case.url, &idp.client(), &policies(), &nas, &sidecar()).await;
+    let result = offboarding::round(&case.url, &directory.client(), &policies(), &nas, &sidecar()).await;
     assert!(matches!(result, Err(OffboardError::HeldBack(_))), "{result:?}");
     let job = case.job().await.expect("job");
     assert_eq!(job.last_success, success, "the staleness alert must fire");
@@ -464,4 +475,99 @@ async fn test_every_open_session_of_a_revoked_device_is_disconnected() {
     );
     let audit = case.audit(dev).await;
     assert_eq!(audit.iter().filter(|(_, a)| a == "disconnect:ack").count(), 2);
+}
+
+// --- the one-time subject replacement (a new identity provider) ------------------------------------
+
+fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+    list.iter().map(|(old, new)| (old.to_string(), new.to_string())).collect()
+}
+
+#[tokio::test]
+async fn test_new_subjects_keep_devices_and_grants() {
+    let admin = need_db!();
+    let mut case = Case::new(&admin).await;
+    case.person("old-a", true).await;
+    case.person("old-b", false).await;
+    case.person("other", false).await;
+    let dev = case.device("old-a", Some("192.0.2.50")).await;
+    let grant = registry::create_grant(&mut case.db, "old-a", "app.geteduroam.sh", "Laptop").await.expect("grant");
+    registry::start_session(&mut case.db, "old-a").await.expect("session");
+    registry::mark_absent(&mut case.db, "old-a").await.expect("absent");
+    case.db.commit().await.expect("commit");
+    let dev_b = case.device("old-b", None).await;
+    let nas = FakeDisconnector::new(DisconnectResult::Ack);
+    actions::revoke_now(&mut case.db, dev_b, "old-b", &nas).await.expect("revoke");
+    let replaced = offboarding::replace_subjects(&case.url, &pairs(&[("old-a", "new-a"), ("old-b", "new-b")]))
+        .await
+        .expect("replaced");
+    assert_eq!(
+        replaced.iter().map(|r| (r.new.as_str(), r.devices, r.grants)).collect::<Vec<_>>(),
+        [("new-a", 1, 1), ("new-b", 1, 0)]
+    );
+    // the same person under the new subject: admin flag, policy, devices, grant, audit
+    assert_eq!(case.is_admin("new-a").await, Some(true));
+    assert_eq!(registry::person_policy(&mut case.db, "new-a").await.expect("policy").as_deref(), Some("residents"));
+    case.db.commit().await.expect("commit");
+    assert_eq!(case.count("SELECT count(*) FROM person WHERE sub LIKE 'old-%'").await, 0);
+    assert_eq!(case.count(&format!("SELECT count(*) FROM device WHERE owner = 'new-a' AND id = '{dev}'")).await, 1);
+    assert!(!case.revoked(dev).await);
+    assert_eq!(
+        case.count(&format!("SELECT count(*) FROM oauth_grant WHERE owner = 'new-a' AND id = '{grant}'")).await,
+        1
+    );
+    assert!(case.count("SELECT count(*) FROM audit WHERE actor = 'new-b'").await > 0);
+    assert_eq!(case.count("SELECT count(*) FROM audit WHERE actor LIKE 'old-%'").await, 0);
+    // the portal sessions end (a new login), the absence note goes
+    assert_eq!(case.count("SELECT count(*) FROM web_session").await, 0);
+    assert_eq!(case.count("SELECT count(*) FROM person WHERE absent_since IS NOT NULL").await, 0);
+    // a round with the new provider's directory finds them
+    let directory =
+        dir(&[("new-a", true, &["it-admins"]), ("new-b", true, &["residents"]), ("other", true, &["residents"])]);
+    let report = offboarding::reconcile(&mut case.db, &directory, &policies(), &nas, &sidecar()).await.expect("round");
+    assert_eq!((report.pending, report.offboarded, report.revoked), (0, 0, 0));
+}
+
+#[tokio::test]
+async fn test_replacing_subjects_is_all_or_nothing() {
+    let admin = need_db!();
+    let mut case = Case::new(&admin).await;
+    for sub in ["a", "b", "taken"] {
+        case.person(sub, false).await;
+    }
+    let dev = case.device("a", None).await;
+    let before = case.count("SELECT count(*) FROM person WHERE sub IN ('a', 'b', 'taken')").await;
+    for (why, list) in [
+        ("a new subject in the registry already", vec![("a", "a2"), ("b", "taken")]),
+        ("an old subject the registry does not know", vec![("a", "a2"), ("nobody", "n2")]),
+        ("a chain", vec![("a", "b2"), ("b2", "c2")]),
+        ("a subject twice", vec![("a", "x"), ("b", "x")]),
+        ("an empty subject", vec![("a", "")]),
+    ] {
+        let result = offboarding::replace_subjects(&case.url, &pairs(&list)).await;
+        assert!(
+            matches!(result, Err(OffboardError::Registry(registry::RegistryError::Invalid(_)))),
+            "{why}: {result:?}"
+        );
+        assert_eq!(case.count("SELECT count(*) FROM person WHERE sub IN ('a', 'b', 'taken')").await, before, "{why}");
+        assert_eq!(case.count("SELECT count(*) FROM person WHERE sub IN ('a2', 'b2', 'c2', 'x')").await, 0, "{why}");
+        assert_eq!(case.count(&format!("SELECT count(*) FROM device WHERE owner = 'a' AND id = '{dev}'")).await, 1);
+    }
+}
+
+#[tokio::test]
+async fn test_replacing_subjects_waits_for_no_round() {
+    let admin = need_db!();
+    let mut case = Case::new(&admin).await;
+    case.person("a", false).await;
+    let mut other = PgConnection::connect(&case.url).await.expect("connect");
+    let held: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtext($1))")
+        .bind(LOCK_KEY)
+        .fetch_one(&mut other)
+        .await
+        .expect("lock");
+    assert!(held);
+    let result = offboarding::replace_subjects(&case.url, &pairs(&[("a", "a2")])).await;
+    assert!(matches!(result, Err(OffboardError::Locked("offboarding"))), "{result:?}");
+    assert_eq!(case.count("SELECT count(*) FROM person WHERE sub = 'a'").await, 1);
 }

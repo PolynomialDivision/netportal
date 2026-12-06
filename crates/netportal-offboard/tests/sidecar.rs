@@ -38,10 +38,7 @@ async fn test_heartbeat_after_a_round() {
 async fn test_heartbeat_even_when_the_round_fails() {
     let tmp = tempfile::tempdir().expect("tmp");
     let beat = tmp.path().join("beat");
-    let s = settings(
-        &beat,
-        &[("NETPORTAL_AUTHENTIK_API", "http://127.0.0.1:9/api/v3"), ("NETPORTAL_AUTHENTIK_TOKEN", "t")],
-    );
+    let s = settings(&beat, &[("NETPORTAL_DIRECTORY_URL", "http://127.0.0.1:9"), ("NETPORTAL_DIRECTORY_TOKEN", "t")]);
     let result = offboarding::run(&s, 0, false).await;
     assert!(matches!(result, Err(OffboardError::Registry(_))), "{result:?}");
     assert!(beat.exists());
@@ -72,10 +69,7 @@ async fn test_every_n_seconds() {
     // rounds go on (also failing ones) and touch the heartbeat after each, until the stop signal
     let tmp = tempfile::tempdir().expect("tmp");
     let beat = tmp.path().join("beat");
-    let s = settings(
-        &beat,
-        &[("NETPORTAL_AUTHENTIK_API", "http://127.0.0.1:9/api/v3"), ("NETPORTAL_AUTHENTIK_TOKEN", "t")],
-    );
+    let s = settings(&beat, &[("NETPORTAL_DIRECTORY_URL", "http://127.0.0.1:9"), ("NETPORTAL_DIRECTORY_TOKEN", "t")]);
     let nas = FakeDisconnector::new(DisconnectResult::Ack);
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     let watch = {
@@ -93,9 +87,8 @@ async fn test_every_n_seconds() {
             seen.len()
         })
     };
-    let api = netportal_offboard::directory::UsersApi::new(
-        "http://127.0.0.1:9/api/v3",
-        netportal_core::config::Secret::new("t".into()),
+    let api = netportal_offboard::directory::DirectoryClient::new(
+        s.directory.as_ref().expect("the directory's settings"),
         Duration::from_secs(1),
     )
     .expect("client");

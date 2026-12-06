@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The Wi-Fi flows end to end (started by tests/integration/run.sh).
 
-A resident logs in through (mock) Authentik, enrols devices per platform, the access point
+A resident logs in through the (mock) OIDC provider, enrols devices per platform, the access point
 (eapol_test) connects with what the device would install, revocation cuts the session (a
 Disconnect-Request the fake access point accepts) and the next connection fails; renewal,
 the Let's Wi-Fi OAuth flow of the geteduroam apps, offboarding, admin rights, CSRF, metrics.
@@ -164,7 +164,7 @@ def check(name, ok, detail=""):
 
 def users(*people):
     """The mock's directory (the first person logs in); a person given twice is listed once (the
-    first time), as Authentik lists everyone once (the portal refuses a uid twice)."""
+    first time), as the directory lists everyone once (the portal refuses an id twice)."""
     unique = {}
     for person in people:
         unique.setdefault(person[0], person)
@@ -354,7 +354,7 @@ def main():
     s, r = login(BOB)
     check("a person outside the Wi-Fi groups is refused", r.status_code == 403, r.status_code)
     s, r = login(ALICE)
-    check("a resident logs in through Authentik", r.status_code == 200 and "Your devices" in r.text, r.status_code)
+    check("a resident logs in through the provider", r.status_code == 200 and "Your devices" in r.text, r.status_code)
     if failures:
         print("cannot log in: stopping")
         return 1
@@ -640,7 +640,7 @@ def main():
     check("... the landing page stays at /welcome", r.status_code == 200 and "/login" in r.text, r.status_code)
     requests.post(IDP + "/_test/users", json=[])
     out = subprocess.run(CLI + ["offboard"], cwd=ROOT, capture_output=True, text=True)
-    check("an empty Authentik answer revokes nothing (fails safe)", out.returncode != 0)
+    check("an empty directory revokes nothing (fails safe)", out.returncode != 0)
 
     recheck_checks()
 
@@ -702,7 +702,7 @@ def recheck_checks():
     # the access point still has the session: its next Interim-Update
     accounting({**base, "Acct-Status-Type": "Interim-Update", "Acct-Session-Id": '"%s"' % live,
                 "Acct-Session-Time": "60"})
-    sidecar = {k: v for k, v in os.environ.items() if k not in ("NETPORTAL_AUTHENTIK_API", "NETPORTAL_AUTHENTIK_TOKEN")}
+    sidecar = {k: v for k, v in os.environ.items() if k not in ("NETPORTAL_DIRECTORY_URL", "NETPORTAL_DIRECTORY_TOKEN")}
     sidecar.update({"NETPORTAL_DISCONNECT_RECHECK_S": "2", "NETPORTAL_HEARTBEAT": str(RUN / "recheck.heartbeat")})
     loop = subprocess.Popen(CLI + ["offboard", "--every", "3600"], cwd=ROOT, env=sidecar, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, text=True)

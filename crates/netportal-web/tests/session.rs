@@ -27,7 +27,7 @@ async fn test_removed_from_the_admin_group_loses_admin_at_once() {
     assert_eq!(b.get("/admin").await.status, StatusCode::OK);
     let mut db = portal.db().await;
     // the offboarding round takes the right away: the portal sessions end at once (security
-    // review L2), the next login gets the groups from Authentik
+    // review L2), the next login gets the groups from the provider
     registry::set_admin(&mut db, &person.sub, false).await.expect("admin");
     db.commit().await.expect("commit");
     assert!(b.get("/admin").await.to_login());

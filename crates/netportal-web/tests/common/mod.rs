@@ -1,7 +1,8 @@
-//! Shared test pieces: a fake Authentik OIDC provider (a real HTTP server on 127.0.0.1: discovery,
-//! JWKS, authorize, token with client authentication and PKCE, RS256 ID tokens with nonce and
-//! groups, claims that can be left out; and the users API the portal checks admin rights with:
-//! everyone who logged in, with the groups of their latest login unless a test changes them), a
+//! Shared test pieces: a fake OIDC provider (a real HTTP server on 127.0.0.1: discovery, JWKS,
+//! authorize, token with client authentication and PKCE, RS256 ID tokens with nonce and groups
+//! (the `groups` claim only for the `groups` scope), claims that can be left out) that also
+//! plays the house directory the portal checks admin rights with (`/v1/snapshot`: everyone who
+//! logged in, with the groups of their latest login unless a test changes them), a
 //! PKI made by the ceremony, a fresh registry database per
 //! test (`NETPORTAL_TEST_DATABASE_URL`, `tools/test-db.sh`), the portal built around them with
 //! a test clock, and a browser that sends requests through the router (`tower::ServiceExt::oneshot`)
@@ -38,9 +39,9 @@ use uuid::Uuid;
 pub const CLIENT_ID: &str = "netportal";
 pub const CLIENT_SECRET: &str = "idp-client-secret";
 pub const BASE_URL: &str = "http://wifi.test";
-pub const LOGOUT_URL: &str = "https://login.test/if/flow/house-logout/";
-/// The users API's token (NETPORTAL_AUTHENTIK_TOKEN).
-pub const API_TOKEN: &str = "idp-api-token";
+pub const LOGOUT_URL: &str = "https://id.test/auth/v1/oidc/logout";
+/// The directory's token (NETPORTAL_DIRECTORY_TOKEN).
+pub const DIRECTORY_TOKEN: &str = "directory-token";
 
 fn b64(data: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(data)
@@ -84,6 +85,8 @@ struct Code {
     nonce: String,
     redirect_uri: String,
     challenge: String,
+    /// the `groups` scope was asked for
+    groups: bool,
 }
 
 struct IdpState {
@@ -93,12 +96,16 @@ struct IdpState {
     jwk: Value,
     user: Option<Person>,
     codes: HashMap<String, Code>,
-    /// the users API: sub -> (active, groups)
+    /// the directory: sub -> (active, groups)
     directory: BTreeMap<String, (bool, Vec<String>)>,
-    /// the users API answers this status instead
-    api_fails: Option<u16>,
-    /// users API requests so far
-    api_calls: usize,
+    /// the directory answers this status instead
+    directory_fails: Option<u16>,
+    /// snapshot requests so far
+    directory_reads: usize,
+    /// the snapshot's `generated_at` this many seconds ago (a directory that lags behind)
+    lag_s: i64,
+    /// the portal's test clock (the directory's time moves with it)
+    clock: Option<netportal_web::clock::Clock>,
 }
 
 pub struct FakeIdp {
@@ -107,7 +114,7 @@ pub struct FakeIdp {
     state: Arc<Mutex<IdpState>>,
 }
 
-fn id_token(st: &IdpState, person: &Person, nonce: &str) -> String {
+fn id_token(st: &IdpState, person: &Person, nonce: &str, groups: bool) -> String {
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
     let mut claims = json!({"iss": st.issuer, "aud": CLIENT_ID, "sub": person.sub, "iat": now, "exp": now + 300,
         "nonce": nonce, "preferred_username": person.username, "name": person.name, "groups": person.groups,
@@ -115,6 +122,9 @@ fn id_token(st: &IdpState, person: &Person, nonce: &str) -> String {
     if let Some(map) = claims.as_object_mut() {
         for key in &person.omit {
             map.remove(*key);
+        }
+        if !groups {
+            map.remove("groups");
         }
     }
     let head = b64(json!({"alg": "RS256", "typ": "JWT", "kid": "k1"}).to_string().as_bytes());
@@ -128,10 +138,11 @@ async fn discovery(State(st): State<Arc<Mutex<IdpState>>>) -> Response {
     let st = st.lock().expect("idp");
     axum::Json(json!({
         "issuer": st.issuer,
-        "authorization_endpoint": format!("{}/application/o/authorize/", st.base),
-        "token_endpoint": format!("{}/application/o/token/", st.base),
-        "userinfo_endpoint": format!("{}/application/o/userinfo/", st.base),
-        "jwks_uri": format!("{}/application/o/netportal/jwks/", st.base),
+        "authorization_endpoint": format!("{}/auth/v1/oidc/authorize", st.base),
+        "token_endpoint": format!("{}/auth/v1/oidc/token", st.base),
+        "userinfo_endpoint": format!("{}/auth/v1/oidc/userinfo", st.base),
+        "jwks_uri": format!("{}/auth/v1/oidc/certs", st.base),
+        "scopes_supported": ["openid", "profile", "email", "groups"],
         "response_types_supported": ["code"], "subject_types_supported": ["public"],
         "id_token_signing_alg_values_supported": ["RS256"], "code_challenge_methods_supported": ["S256"],
         "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post"],
@@ -158,6 +169,7 @@ async fn authorize(State(st): State<Arc<Mutex<IdpState>>>, Query(q): Query<HashM
         nonce: nonce.clone(),
         redirect_uri: redirect.clone(),
         challenge: q.get("code_challenge").cloned().unwrap_or_default(),
+        groups: q.get("scope").is_some_and(|s| s.split(' ').any(|s| s == "groups")),
     };
     st.codes.insert(code.clone(), entry);
     let state = q.get("state").cloned().unwrap_or_default();
@@ -189,33 +201,33 @@ async fn token(
     {
         return (StatusCode::BAD_REQUEST, axum::Json(json!({"error": "invalid_grant"}))).into_response();
     }
-    let token = id_token(&st, &entry.person, &entry.nonce);
+    let token = id_token(&st, &entry.person, &entry.nonce, entry.groups);
     axum::Json(json!({"access_token": "at", "token_type": "Bearer", "expires_in": 300, "id_token": token}))
         .into_response()
 }
 
-/// `GET /api/v3/core/users/`: Authentik's paged list (one page) of the directory.
-async fn users(State(st): State<Arc<Mutex<IdpState>>>, headers: HeaderMap) -> Response {
+/// `GET /v1/snapshot`: the house directory's minimal view.
+async fn snapshot(State(st): State<Arc<Mutex<IdpState>>>, headers: HeaderMap) -> Response {
     let mut st = st.lock().expect("idp");
-    st.api_calls += 1;
-    if let Some(status) = st.api_fails {
+    st.directory_reads += 1;
+    if let Some(status) = st.directory_fails {
         return StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR).into_response();
     }
     let auth = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
-    if auth != Some(&format!("Bearer {API_TOKEN}")) {
-        return (StatusCode::FORBIDDEN, axum::Json(json!({"detail": "no"}))).into_response();
+    if auth != Some(&format!("Bearer {DIRECTORY_TOKEN}")) {
+        return (StatusCode::UNAUTHORIZED, axum::Json(json!({"error": "unauthorized"}))).into_response();
     }
-    let results: Vec<Value> = st
+    let people: Vec<Value> = st
         .directory
         .iter()
-        .map(|(sub, (active, groups))| {
-            json!({"uid": sub, "username": sub, "is_active": active,
-                   "groups_obj": groups.iter().map(|g| json!({"name": g})).collect::<Vec<_>>()})
-        })
+        .map(|(sub, (active, groups))| json!({"id": sub, "username": sub, "active": active, "groups": groups}))
         .collect();
-    let body = json!({"pagination": {"next": 0, "current": 1, "count": results.len(), "total_pages": 1},
-                      "results": results});
-    axum::Json(body).into_response()
+    let now = st.clock.as_ref().map_or_else(time::OffsetDateTime::now_utc, |clock| clock());
+    let generated_at =
+        (now - time::Duration::seconds(st.lag_s)).format(&time::format_description::well_known::Rfc3339).expect("time");
+    axum::Json(json!({"schema": 1, "generated_at": generated_at, "provider": "fake", "complete": true,
+                      "groups": [], "people": people}))
+    .into_response()
 }
 
 impl FakeIdp {
@@ -223,7 +235,7 @@ impl FakeIdp {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("address");
         let base = format!("http://{addr}");
-        let issuer = format!("{base}/application/o/netportal/");
+        let issuer = format!("{base}/auth/v1/");
         let rsa = Rsa::generate(2048).expect("rsa");
         let jwk = json!({"kty": "RSA", "alg": "RS256", "use": "sig", "kid": "k1",
             "n": b64(&rsa.n().to_vec()), "e": b64(&rsa.e().to_vec())});
@@ -236,15 +248,17 @@ impl FakeIdp {
             user: None,
             codes: HashMap::new(),
             directory: BTreeMap::new(),
-            api_fails: None,
-            api_calls: 0,
+            directory_fails: None,
+            directory_reads: 0,
+            lag_s: 0,
+            clock: None,
         }));
         let app = Router::new()
-            .route("/application/o/netportal/.well-known/openid-configuration", get(discovery))
-            .route("/application/o/netportal/jwks/", get(jwks))
-            .route("/application/o/authorize/", get(authorize))
-            .route("/application/o/token/", post(token))
-            .route("/api/v3/core/users/", get(users))
+            .route("/auth/v1/.well-known/openid-configuration", get(discovery))
+            .route("/auth/v1/oidc/certs", get(jwks))
+            .route("/auth/v1/oidc/authorize", get(authorize))
+            .route("/auth/v1/oidc/token", post(token))
+            .route("/v1/snapshot", get(snapshot))
             .with_state(state.clone());
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
@@ -259,28 +273,38 @@ impl FakeIdp {
         st.directory.insert(person.sub.clone(), (true, person.groups.clone()));
     }
 
-    /// The person's groups in the users API only (the next ID token keeps the login's).
+    /// The person's groups in the directory only (the next ID token keeps the login's).
     pub fn set_groups(&self, sub: &str, groups: &[&str]) {
         let mut st = self.state.lock().expect("idp");
         let active = st.directory.get(sub).map(|(a, _)| *a).unwrap_or(true);
         st.directory.insert(sub.to_string(), (active, groups.iter().map(|g| g.to_string()).collect()));
     }
 
-    /// The person deactivated (`false`) or active again in the users API.
+    /// The person deactivated (`false`) or active again in the directory.
     pub fn set_active(&self, sub: &str, active: bool) {
         if let Some(entry) = self.state.lock().expect("idp").directory.get_mut(sub) {
             entry.0 = active;
         }
     }
 
-    /// The users API answers this HTTP status (`None`: works again).
-    pub fn fail_api(&self, status: Option<u16>) {
-        self.state.lock().expect("idp").api_fails = status;
+    /// The person deleted: no longer in the directory.
+    pub fn remove(&self, sub: &str) {
+        self.state.lock().expect("idp").directory.remove(sub);
     }
 
-    /// Users API requests so far.
-    pub fn api_calls(&self) -> usize {
-        self.state.lock().expect("idp").api_calls
+    /// The directory answers this HTTP status (`None`: works again).
+    pub fn fail_directory(&self, status: Option<u16>) {
+        self.state.lock().expect("idp").directory_fails = status;
+    }
+
+    /// The directory's snapshot lags this many seconds behind the provider (`generated_at`).
+    pub fn lag(&self, seconds: i64) {
+        self.state.lock().expect("idp").lag_s = seconds;
+    }
+
+    /// Snapshot requests so far.
+    pub fn directory_reads(&self) -> usize {
+        self.state.lock().expect("idp").directory_reads
     }
 }
 
@@ -359,8 +383,8 @@ pub fn env(db_url: &str, idp: &FakeIdp, base_url: &str) -> HashMap<String, Strin
         ("NETPORTAL_DEVICE_CA_KEY", path("device-ca.key")),
         ("NETPORTAL_PASSPOINT", "true".into()),
         ("NETPORTAL_LOGOUT_URL", LOGOUT_URL.into()),
-        ("NETPORTAL_AUTHENTIK_API", format!("{}/api/v3", idp.base)),
-        ("NETPORTAL_AUTHENTIK_TOKEN", API_TOKEN.into()),
+        ("NETPORTAL_DIRECTORY_URL", idp.base.clone()),
+        ("NETPORTAL_DIRECTORY_TOKEN", DIRECTORY_TOKEN.into()),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v))
@@ -393,6 +417,7 @@ impl Portal {
             registry::init(&mut db, &settings.policies.list).await.expect("init");
         }
         let clock = TestClock::new();
+        idp.state.lock().expect("idp").clock = Some(clock.clock());
         let telemetry = Telemetry::from_settings(&settings).expect("telemetry");
         let app = App::new(settings, telemetry, clock.clock()).expect("app");
         Portal {
@@ -404,6 +429,11 @@ impl Portal {
             idp,
             base_url: base_url.trim_end_matches('/').to_string(),
         }
+    }
+
+    /// One round of the directory poll (`AdminCheck::poll`, not running in tests).
+    pub async fn poll(&self) {
+        self.app.admin_check.refresh().await;
     }
 
     pub fn browser(&self) -> Browser<'_> {
@@ -633,7 +663,10 @@ impl Browser<'_> {
         let answer = http.get(&authorize).send().await.expect("authorize");
         let callback = answer.headers().get("location").and_then(|v| v.to_str().ok()).expect("callback").to_string();
         let local = callback.strip_prefix(&self.portal.base_url).expect("callback to the portal").to_string();
-        self.get(&local).await
+        let r = self.get(&local).await;
+        // the background poll, which `serve` runs: the new person is in the portal's snapshot
+        self.portal.poll().await;
+        r
     }
 
     pub async fn logged_in(mut self, person: &Person) -> Self {

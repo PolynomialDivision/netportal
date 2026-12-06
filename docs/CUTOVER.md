@@ -18,7 +18,7 @@ the record of the switch-over. The checks after the cutover stay useful after an
 
 | Who | What |
 |---|---|
-| Residents | "Log out" ends the portal session of this browser only; "Log out everywhere" (next to it) ends all of theirs. Every device loses the house Wi-Fi at the cutover until it is enrolled again (the Rust registry starts empty: RADIUS rejects the old certificates as `unknown_cert`). The portal asks for the (automatic) Authentik login once (new cookie format). Apple: the old profile must be removed by hand, the new one has another identifier (PARITY.md, PKI). geteduroam apps (Android, Windows, Linux, iOS): log in once more (the old grants are in the Python database). Android Passpoint: download again |
+| Residents | "Log out" ends the portal session of this browser only; "Log out everywhere" (next to it) ends all of theirs. Every device loses the house Wi-Fi at the cutover until it is enrolled again (the Rust registry starts empty: RADIUS rejects the old certificates as `unknown_cert`). The portal asks for the (automatic) provider login once (new cookie format). Apple: the old profile must be removed by hand, the new one has another identifier (PARITY.md, PKI). geteduroam apps (Android, Windows, Linux, iOS): log in once more (the old grants are in the Python database). Android Passpoint: download again |
 | FreeRADIUS | `radius/` against the database `netportal_rust` (schema `radius`, RADIUS_CONTRACT.md); same role `radius`, same ports, same `clients.conf`, same server certificate |
 | The PKI | unchanged: the Rust portal issues from the Python ceremony's device CA (without name constraints it serves every realm; `tests/pki.rs::test_a_device_ca_without_name_constraints_serves_every_realm`). A new ceremony is a separate decision (it would need every device enrolled again anyway, so the cutover is the cheapest moment, see "Optional: a new PKI") |
 | Monitoring | the same metric names, alert rules and dashboards (house-infra `stacks/monitoring`); new: `netportal_job_up{job="offboarding"}` and its attempt/duration gauges (the offboarding is now a recorded job), the Disconnect reconciliation's `netportal_disconnect_rechecks_total{result}`, `netportal_locked_sessions_live{reason}` and `netportal_job_*{job="disconnect_recheck"}` (alert rules: PARITY.md, offboard); `/metrics` answers OpenMetrics to Prometheus, with a bearer token when `NETPORTAL_METRICS_TOKEN_FILE` is set |
@@ -48,13 +48,12 @@ the record of the switch-over. The checks after the cutover stay useful after an
    `make validate` (it also renders the `netaccess-rust` scenario), review, commit.
 5. `make secrets-init`, then `make secrets-status`: `vault_netaccess_rust_db_password`,
    `vault_netaccess_rust_jobs_db_password`, `vault_netaccess_rust_session_secret`,
-   `vault_netaccess_rust_metrics_token` (the `/metrics` bearer token, 32 bytes or more) and
-   `vault_authentik_api_token_netportal_web` (the web app's own Authentik reader,
-   `netportal-web-reader`, view users only) are set. Deploy `authentik` first (its blueprint
-   makes that account and its token), then `monitoring` (it makes the network
+   `vault_netaccess_rust_metrics_token` (the `/metrics` bearer token, 32 bytes or more) and the
+   portal's own directory token (the minimal view) are set. Deploy the identity provider and the
+   house directory first, then `monitoring` (it makes the network
    `metrics-netportal` and gives Prometheus the bearer token), then netaccess on the day.
    What house-infra's render gives the containers (PARITY.md, Settings): the portal
-   `NETPORTAL_AUTHENTIK_API` and `NETPORTAL_AUTHENTIK_TOKEN` (without them every admin request is
+   `NETPORTAL_DIRECTORY_URL` and `NETPORTAL_DIRECTORY_TOKEN` (without them every admin request is
    refused), `NETPORTAL_METRICS_LISTEN` on its fixed address in `metrics-netportal` and
    `NETPORTAL_METRICS_TOKEN`; the offboarding sidecar `NETPORTAL_ACCT_INTERIM_S` (the same value
    as FreeRADIUS; `NETPORTAL_DISCONNECT_RECHECK_S` stays at its 30 s). Caddy is unchanged: it
@@ -108,10 +107,10 @@ On the host unless said otherwise. `psql` as the superuser:
    job after its first run and for `offboarding` after its first round. No `Netportal*` alert
    firing (`NetportalOffboardingStale` is quiet: init-db seeds `last_success`). Grafana overview:
    the Wi-Fi tiles (registry up, active devices) show values.
-4. **Portal login.** `https://wifi.<base_domain>` from the house network: the Authentik login,
+4. **Portal login.** `https://wifi.<base_domain>` from the house network: the provider's login,
    back to "My devices" (empty). As an it-admin: `/admin` opens. Log out: back to the house
    logout page. With a test admin account logged in on two browsers: "Log out everywhere" ends
-   both. Take the test account out of `it-admins` in Authentik: within 30 s `/admin` answers 403
+   both. Take the test account out of `it-admins` in the provider: within 30 s `/admin` answers 403
    and the account's portal sessions end (no offboarding round needed).
 5. **RADIUS reject.** A device still on its Python certificate tries the SSID and fails; the
    admin page "Authentication" (or
@@ -134,7 +133,7 @@ On the host unless said otherwise. `psql` as the superuser:
    30 s); `netportal_locked_sessions_live` is 0.
 9. **Offboarding round.** `docker logs netportal-offboard` after 15 minutes: no `offboarding failed`;
    `SELECT name, last_success, last_error FROM job WHERE name = 'offboarding';` (a fresh
-   `last_success`). With a test account: take it out of `residents` in Authentik; within one
+   `last_success`). With a test account: take it out of `residents` in the provider; within one
    round its devices are revoked and disconnected (`audit` `revoke` by `offboarding`); move a
    test account to `former-residents`: its devices move to the guests VLAN (`policy:guests`).
 10. **Collector rounds.** `SELECT name, last_success, last_error, duration_s FROM job ORDER BY name;`:

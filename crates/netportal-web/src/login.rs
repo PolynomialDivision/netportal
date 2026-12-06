@@ -27,7 +27,7 @@ pub fn redirect(location: &str) -> Response {
     response
 }
 
-/// `GET /login`: to Authentik's authorization endpoint (code flow, PKCE S256, state, nonce; the
+/// `GET /login`: to the provider's authorization endpoint (code flow, PKCE S256, state, nonce; the
 /// three secrets stay in the encrypted session cookie until the callback).
 pub async fn login(State(app): State<App>, ctx: Ctx) -> Result<Response, Reject> {
     let started = app.oidc.start().await.map_err(|e| {
@@ -129,7 +129,7 @@ async fn end_sessions(db: &mut Db, login: &Login, everywhere: bool) -> Result<()
 }
 
 /// The cookie's session ends (`everywhere`: every session of the person), the cookie is removed,
-/// then to the house's logout (`NETPORTAL_LOGOUT_URL`, which ends the Authentik session; the
+/// then to the house's logout (`NETPORTAL_LOGOUT_URL`, which ends the provider's session; the
 /// portal's own page would log straight back in) or `/`. A login the cookie no longer counts
 /// (idle or too old) still ends its row, so a copy of the cookie that kept it alive stops too.
 /// When the registry cannot end it, the cookie stays and the answer is 503 (`logout_failed`):

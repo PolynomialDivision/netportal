@@ -173,7 +173,7 @@ pub(crate) fn to_json<T: serde::Serialize>(value: &T) -> Result<Value, Reject> {
 /// The Wi-Fi device of this URL for this person, not revoked, else 404: theirs, or another
 /// person's for an admin. The admin view (other people's devices, conflicts, owners) needs the
 /// right checked live: for another person's device it is required (refused or 503 without it),
-/// for their own it is the admin's view when Authentik confirms it and the resident's when it
+/// for their own it is the admin's view when the directory confirms it and the resident's when it
 /// cannot be asked.
 async fn visible_device(
     app: &App,

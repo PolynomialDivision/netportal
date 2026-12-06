@@ -157,7 +157,7 @@ pub async fn read_body_within(deadline: std::time::Duration, req: Request, next:
 }
 
 /// The gate of the admin routes (`web::Gate::Admin`, inside [`browser`]): the login and the admin
-/// right checked live with Authentik ([`Ctx::gate_admin`]: as [`Ctx::need_admin`], or
+/// right checked against the directory ([`Ctx::gate_admin`]: as [`Ctx::need_admin`], or
 /// [`Ctx::api_admin`] for the JSON routes) before the handler runs; the handler takes the
 /// [`crate::ctx::Admin`] it leaves in the request. A refusal is rendered by [`browser`] (403, 503,
 /// or the login).
@@ -327,7 +327,8 @@ fn finish(app: &App, ctx: &Ctx, original: Option<Session>, mut response: Respons
             );
         }
         let login = ctx.session().login.clone();
-        let user = login.map(|l| User { sub: l.sub, username: l.username, name: l.name, listed_admin: false });
+        let user =
+            login.map(|l| User { sub: l.sub, username: l.username, name: l.name, listed_admin: false, login_at: None });
         let base = app.base(ctx, user.as_ref());
         response = render(app, &base, ctx.wants_json(), &reject);
     }

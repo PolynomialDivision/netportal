@@ -1,11 +1,14 @@
-//! The login with Authentik (OpenID Connect, INVENTORY 4.4) through the `openidconnect` crate:
+//! The login with any OpenID Connect provider (INVENTORY 4.4) through the `openidconnect` crate:
 //! discovery of `<NETPORTAL_OIDC_ISSUER>/.well-known/openid-configuration` (lazily at the first
 //! login, cached for an hour, dropped after a failed ID token check so a rotated signing key is
 //! fetched again), the authorization code flow with PKCE S256, `state` and `nonce` (kept in the
 //! encrypted session cookie), the code exchange with the client secret (HTTP Basic), and the
 //! ID token's validation (signature against the provider's JWKS, `iss`, `aud`, `exp`, `nonce`).
+//! The scopes are `openid profile email groups` (several providers release the `groups` claim
+//! only for the `groups` scope; the client must be allowed it).
 //! The claims come from the validated ID token only: `sub` (required: a token without it is a
-//! failed login), `preferred_username`, `name` and Authentik's `groups` (names).
+//! failed login; it is the house directory's `id` and the registry's `person.sub`),
+//! `preferred_username`, `name` and `groups` (a list of plain group names; missing: no groups).
 //!
 //! The HTTP client is the workspace's reqwest: no redirects (SSRF), 10 s per request, answers
 //! read up to 1 MiB. A plain-http issuer is accepted only on a loopback address (tests).
@@ -33,7 +36,7 @@ const DISCOVERY_TTL: Duration = Duration::from_secs(3600);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_ANSWER: usize = 1 << 20;
 
-/// Authentik's `groups` claim (group names) next to the standard claims.
+/// The `groups` claim (group names) next to the standard claims.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct HouseClaims {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -109,7 +112,7 @@ pub struct Oidc {
 }
 
 impl Oidc {
-    /// `issuer` as configured (Authentik's ends with a slash), the callback URL
+    /// `issuer` exactly as the provider names itself (with its trailing slash, if any), the callback URL
     /// (`NETPORTAL_BASE_URL` + `/auth/callback`).
     pub fn new(issuer: &str, client_id: &str, client_secret: &str, redirect: &str) -> Result<Oidc, String> {
         let parsed = url::Url::parse(issuer).map_err(|e| format!("NETPORTAL_OIDC_ISSUER: {e}"))?;
@@ -168,8 +171,8 @@ impl Oidc {
         *self.cached.lock().await = None;
     }
 
-    /// The authorization request: response_type code, scope `openid profile email`, state,
-    /// nonce, PKCE S256.
+    /// The authorization request: response_type code, scope `openid profile email groups`,
+    /// state, nonce, PKCE S256.
     pub async fn start(&self) -> Result<Started, LoginFailed> {
         let client = self.client().await?;
         let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
@@ -181,6 +184,7 @@ impl Oidc {
             )
             .add_scope(Scope::new("profile".into()))
             .add_scope(Scope::new("email".into()))
+            .add_scope(Scope::new("groups".into()))
             .set_pkce_challenge(challenge)
             .url();
         Ok(Started {
@@ -280,11 +284,11 @@ mod tests {
     #[test]
     fn test_issuer_must_be_https_unless_loopback() {
         let ok = |issuer: &str| Oidc::new(issuer, "c", "s", "https://wifi.example/auth/callback").is_ok();
-        assert!(ok("https://login.example.org/application/o/netportal/"));
-        assert!(ok("http://127.0.0.1:29000/application/o/netportal/"));
-        assert!(ok("http://[::1]:29000/application/o/netportal/"));
-        assert!(!ok("http://login.example.org/application/o/netportal/"));
-        assert!(!ok("ftp://login.example.org/"));
+        assert!(ok("https://id.example.org/auth/v1/"));
+        assert!(ok("http://127.0.0.1:29000/auth/v1/"));
+        assert!(ok("http://[::1]:29000/auth/v1/"));
+        assert!(!ok("http://id.example.org/auth/v1/"));
+        assert!(!ok("ftp://id.example.org/"));
         assert!(!ok("not a url"));
     }
 }

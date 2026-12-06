@@ -8,8 +8,8 @@
 #   CT_ARGS="test_letswifi" ...   only these test modules/classes (unittest names, space-separated)
 #   PORTAL_EXTRA_ENV="RUST_LOG=debug" ...   extra KEY=VALUE pairs for both portal instances
 #
-# Started here: PostgreSQL 18 (Docker, 127.0.0.1:25432), the mock Authentik
-# (tests/integration/mock_authentik.py, extended by mock_idp.py; 127.0.0.1:29000) and two portal
+# Started here: PostgreSQL 18 (Docker, 127.0.0.1:25432), the mock OIDC provider and directory
+# (tests/integration/mock_provider.py, extended by mock_idp.py; 127.0.0.1:29000) and two portal
 # instances (`NETPORTAL_LISTEN=127.0.0.1:<port> $NETPORTAL_BIN serve`) with a fully controlled
 # environment (env -i):
 #   A  127.0.0.1:28080  plain variables, http base URL, Passpoint on, NETPORTAL_POLICIES, the
@@ -79,7 +79,7 @@ printf '%s\n' "$db_b" > "$run/secrets/database-url"
 printf 'ct-session-secret-b-of-at-least-32-bytes\n' > "$run/secrets/session-secret"
 printf 'ct-oidc-secret\n' > "$run/secrets/oidc-client-secret"
 printf 'ct-dae-secret-b\n' > "$run/secrets/dae-secret"
-printf 'mock-reader-token\n' > "$run/secrets/authentik-token"
+printf 'mock-directory-token\n' > "$run/secrets/directory-token"
 printf 'ct-metrics-token-b-of-at-least-32-bytes\n' > "$run/secrets/metrics-token"
 chmod 0600 "$run"/secrets/*
 # read-only, as house-infra mounts it for the container's user
@@ -88,9 +88,9 @@ chmod 0400 "$run/secrets/metrics-token"
 # The instances' environments, one KEY=VALUE per line (no quoting: env -i gets each line as is).
 common() {
   cat <<EOF
-NETPORTAL_OIDC_ISSUER=http://127.0.0.1:$IDP_PORT/application/o/netportal/
+NETPORTAL_OIDC_ISSUER=http://127.0.0.1:$IDP_PORT/auth/v1/
 NETPORTAL_OIDC_CLIENT_ID=netportal
-NETPORTAL_AUTHENTIK_API=http://127.0.0.1:$IDP_PORT/api/v3
+NETPORTAL_DIRECTORY_URL=http://127.0.0.1:$IDP_PORT
 NETPORTAL_ACCT_INTERIM_S=120
 EOF
   for kv in ${PORTAL_EXTRA_ENV:-}; do echo "$kv"; done
@@ -111,9 +111,9 @@ NETPORTAL_DEVICE_CA_CERT=$run/pki/device-ca.pem
 NETPORTAL_DEVICE_CA_KEY=$run/pki/device-ca.key
 NETPORTAL_DAE_SECRET=ct-dae-secret-a
 NETPORTAL_DAE_PORT=23799
-NETPORTAL_AUTHENTIK_TOKEN=mock-reader-token
+NETPORTAL_DIRECTORY_TOKEN=mock-directory-token
 NETPORTAL_PASSPOINT=true
-NETPORTAL_LOGOUT_URL=http://127.0.0.1:$IDP_PORT/if/flow/house-logout/
+NETPORTAL_LOGOUT_URL=http://127.0.0.1:$IDP_PORT/auth/v1/oidc/logout
 NETPORTAL_HEARTBEAT=$run/heartbeat-a
 NETPORTAL_METRICS_LISTEN=127.0.0.1:$METRICS_A
 EOF
@@ -134,7 +134,7 @@ NETPORTAL_CERT_DAYS=30
 NETPORTAL_RENEW_OVERLAP_DAYS=5
 NETPORTAL_DAE_SECRET_FILE=$run/secrets/dae-secret
 NETPORTAL_DAE_PORT=23798
-NETPORTAL_AUTHENTIK_TOKEN_FILE=$run/secrets/authentik-token
+NETPORTAL_DIRECTORY_TOKEN_FILE=$run/secrets/directory-token
 NETPORTAL_PASSPOINT=false
 NETPORTAL_HEARTBEAT=$run/heartbeat-b
 NETPORTAL_METRICS_LISTEN=127.0.0.1:$METRICS_B

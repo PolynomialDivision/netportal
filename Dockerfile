@@ -14,7 +14,7 @@
 # Runs as uid 10001 (the uid the Python image had), with a read-only root filesystem: the only writes are
 # the sidecars' heartbeat files in /tmp (a tmpfs in house-infra). No compiler, no package
 # manager use at run time, no curl: libssl3 (the openssl crate: X.509, PKCS#12) and
-# ca-certificates (Authentik over https; it brings the openssl CLI, which nothing calls) added to
+# ca-certificates (the OIDC provider over https; it brings the openssl CLI, which nothing calls) added to
 # Debian's slim base. Time zones are bundled in the binary (jiff).
 
 # Build: the same Debian release as the run stage (glibc and libssl ABI).

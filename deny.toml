@@ -13,7 +13,7 @@ yanked = "deny"
 # in step. Re-check whenever openidconnect (the only path to both crates) has a new release.
 ignore = [
     # rsa 0.9 (Marvin, no fixed release): openidconnect verifies RS256 ID-token signatures with
-    # Authentik's public key; the attack needs a private-key operation (decryption/signing) the
+    # the provider's public key; the attack needs a private-key operation (decryption/signing) the
     # portal never does with this crate (its own keys are EC, in OpenSSL).
     { id = "RUSTSEC-2023-0071", reason = "rsa: public-key verification only (openidconnect ID tokens); no private RSA key in the process" },
     # crypto-bigint 0.5 (non-constant-time arithmetic; fixed in 0.7.6, which elliptic-curve 0.13

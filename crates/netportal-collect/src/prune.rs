@@ -1,5 +1,5 @@
 //! The job `prune` (Python `collect/prune.py`, INVENTORY 9.10.4): the retention of
-//! `registry::prune`, once a day, also while Authentik cannot be read.
+//! `registry::prune`, once a day, also while the house directory cannot be read.
 
 use indexmap::IndexMap;
 use netportal_core::registry;

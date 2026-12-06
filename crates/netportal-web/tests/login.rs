@@ -16,14 +16,14 @@ async fn test_authorization_request() {
     assert_eq!(r.status, StatusCode::FOUND);
     let location = r.location().expect("location");
     let url = url::Url::parse(&location).expect("url");
-    assert_eq!(url.path(), "/application/o/authorize/");
+    assert_eq!(url.path(), "/auth/v1/oidc/authorize");
     let q: std::collections::HashMap<String, String> = url.query_pairs().into_owned().collect();
     assert_eq!(q["response_type"], "code");
     assert_eq!(q["client_id"], common::CLIENT_ID);
     assert_eq!(q["redirect_uri"], format!("{}/auth/callback", common::BASE_URL));
     let mut scopes: Vec<&str> = q["scope"].split(' ').collect();
     scopes.sort();
-    assert_eq!(scopes, ["email", "openid", "profile"]);
+    assert_eq!(scopes, ["email", "groups", "openid", "profile"]);
     assert_eq!(q["code_challenge_method"], "S256");
     assert_eq!(q["code_challenge"].len(), 43);
     assert!(!q["state"].is_empty() && !q["nonce"].is_empty());

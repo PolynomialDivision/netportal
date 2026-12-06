@@ -102,7 +102,7 @@ class RouteAuthTests(ContractCase):
         b = A.browser()
         r = b.get("/login")
         self.assertEqual(r.status_code, 302)
-        self.assertTrue(r.headers["Location"].startswith("http://127.0.0.1:29000/application/o/authorize/"))
+        self.assertTrue(r.headers["Location"].startswith("http://127.0.0.1:29000/auth/v1/oidc/authorize"))
         self.assertPage(b.get("/auth/callback"), 400)                     # no pending login (state)
         self.assertPage(A.browser().post("/logout"), 400)                 # no CSRF token
         r = b.get("/.well-known/letswifi.json")

@@ -1,4 +1,4 @@
-"""Login and logout through (mock) Authentik (INVENTORY 4.4), where the login returns to, and
+"""Login and logout through the (mock) OIDC provider (INVENTORY 4.4), where the login returns to, and
 rights read from the registry on every request (4.3)."""
 
 import urllib.parse
@@ -23,12 +23,12 @@ class LoginTests(ContractCase):
                 r = inst.browser().get("/login")
                 self.assertEqual(r.status_code, 302)
                 url = urllib.parse.urlsplit(r.headers["Location"])
-                self.assertEqual("%s://%s%s" % (url.scheme, url.netloc, url.path), IDP + "/application/o/authorize/")
+                self.assertEqual("%s://%s%s" % (url.scheme, url.netloc, url.path), IDP + "/auth/v1/oidc/authorize")
                 q = dict(urllib.parse.parse_qsl(url.query))
                 self.assertEqual(q["response_type"], "code")
                 self.assertEqual(q["client_id"], "netportal")
                 self.assertEqual(q["redirect_uri"], inst.base_url + "/auth/callback")
-                self.assertEqual(set(q["scope"].split()), {"openid", "profile", "email"})
+                self.assertEqual(set(q["scope"].split()), {"openid", "profile", "email", "groups"})
                 self.assertEqual(q["code_challenge_method"], "S256")
                 self.assertRegex(q["code_challenge"], r"^[A-Za-z0-9_-]{43}$")
                 self.assertTrue(q.get("state"))
@@ -284,8 +284,8 @@ class LogoutTests(ContractCase):
 class RegistryRightsTests(ContractCase):
     """INVENTORY 4.3: admin and "still a person" are read from the registry on every request;
     the cookie carries no rights. Owner's review 2026-10-29: the registry's admin flag grants
-    nothing by itself, every request that uses admin rights asks Authentik's users API (a
-    confirmation counts 30 s)."""
+    nothing by itself, every request that uses admin rights asks the house directory's snapshot
+    (one counts 30 s; one generated before the person's login cannot take the right away)."""
 
     def tearDown(self):
         idp_directory(reset=True)
@@ -295,12 +295,12 @@ class RegistryRightsTests(ContractCase):
         b = A.browser().logged_in(p)
         self.assertPage(b.get("/admin"), 403)
         self.assertJsonError(b.get("/api/admin/devices"), 403, "forbidden")
-        # the registry alone: Authentik does not confirm it, the flag is cleared, the session ends
+        # the registry alone: the directory does not confirm it, the flag is cleared, the session ends
         A.reg.set_admin(p.sub, True)
         self.assertPage(b.get("/admin"), 403)
         self.assertFalse(A.reg.person(p.sub)["admin"])
         self.assertToLogin(b.get("/"))
-        # the registry and Authentik: admin
+        # the registry and the directory: admin
         b = A.browser().logged_in(p)
         idp_directory(override={p.sub: p.json(groups=["residents", "it-admins"])})
         A.reg.set_admin(p.sub, True)
@@ -310,7 +310,7 @@ class RegistryRightsTests(ContractCase):
         self.assertPage(b.get("/admin"), 403)
         self.assertJsonError(b.get("/api/admin/overview"), 403, "forbidden")
 
-    def test_out_of_the_admin_group_in_authentik_refuses_the_next_admin_request(self):
+    def test_out_of_the_admin_group_in_the_directory_refuses_the_next_admin_request(self):
         """Without an offboarding round: the next admin request (also a script's direct API call)
         is refused, the registry's flag cleared, every session of the person ends."""
         for path, json_api in (("/admin", False), ("/api/admin/devices", True)):
@@ -326,7 +326,7 @@ class RegistryRightsTests(ContractCase):
                 self.assertFalse(A.reg.person(p.sub)["admin"])
                 self.assertToLogin(other.get("/"))
 
-    def test_authentik_failing_refuses_admin_requests_only(self):
+    def test_the_directory_failing_refuses_admin_requests_only(self):
         p = admin_person("down")
         b = A.browser().logged_in(p)
         idp_directory(fail=500)
