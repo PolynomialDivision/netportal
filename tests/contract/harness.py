@@ -334,8 +334,23 @@ def idp_users(*people):
                   timeout=10).raise_for_status()
 
 
+# After a read of the directory that failed, the portal refuses admin requests without asking
+# again for FAILURE_PAUSE (5 s, crates/netportal-web/src/rights.rs).
+FAILURE_PAUSE = 5.5
+_directory_unusable = False
+
+
 def idp_directory(**kw):
+    """Change the mock's directory (mock_idp.py). Putting a directory back that the portal could
+    not use (an error status, nobody in it, a refused envelope) waits out the portal's pause, so
+    the next admin request reads the directory again."""
+    global _directory_unusable
     requests.post(IDP + "/_test/directory", json=kw, timeout=10).raise_for_status()
+    if kw.get("fail") is not None or kw.get("only") == [] or kw.get("snapshot"):
+        _directory_unusable = True
+    elif _directory_unusable and (kw.get("reset") or "fail" in kw):
+        _directory_unusable = False
+        time.sleep(FAILURE_PAUSE)
 
 
 def idp_api_requests():

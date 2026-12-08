@@ -118,11 +118,16 @@ class OffboardingTests(ContractCase):
         adm = Person(["it-admins"], "off-adm")
         ab = A.browser().logged_in(adm)
         res = resident("off-adm2")
-        rb = A.browser().logged_in(res)
         self.assertEqual(ab.get("/admin").status_code, 200)
-        self.assertEqual(rb.get("/admin").status_code, 403)
+        self.assertEqual(A.browser().logged_in(res).get("/admin").status_code, 403)
         idp_directory(override={adm.sub: adm.json(groups=["residents"]),
                                 res.sub: res.json(groups=["residents", "it-admins"])})
+        # res's session begins after the directory changed: the portal's snapshot of before (it
+        # counts 30 s, rights.rs) is older than this login and cannot refuse the new right, so the
+        # request below reads the directory again. A session older than that snapshot would be
+        # refused for up to 30 s, and its flag cleared.
+        rb = A.browser().logged_in(res)
+        self.assertFalse(A.reg.person(res.sub)["admin"])    # the login's groups: no admin yet
         out = self.offboard()
         self.assertEqual(out.returncode, 0, out.stderr[-2000:])
         self.assertToLogin(ab.get("/admin"))         # no admin page any more: the session ended (L2)

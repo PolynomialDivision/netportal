@@ -162,6 +162,9 @@ start_portal() {   # name port
 }
 start_portal a $PORT_A
 start_portal b $PORT_B
+# Each portal's first read of the directory found nobody in it (the mock starts empty): admin
+# requests are refused for FAILURE_PAUSE (5 s, rights.rs) after that, the first admin tests too.
+sleep 5.5
 
 metrics_a="http://127.0.0.1:$METRICS_A" metrics_b="http://127.0.0.1:$METRICS_B"
 bin_json=$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$NETPORTAL_BIN")
