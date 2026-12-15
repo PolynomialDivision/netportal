@@ -881,12 +881,16 @@ async fn test_a_locked_row_does_not_hold_up_the_login() {
         .execute(other.tx().await.expect("tx"))
         .await
         .expect("lock"); // row lock held
+    // Without the function's own 500 ms, this session would wait 10 s: a margin a loaded
+    // machine cannot use up (the role's 1 s was too close: 1.05 s under parallel builds).
+    r.execute("SET lock_timeout = '10s'").await.expect("set");
+    r.execute("SET statement_timeout = '20s'").await.expect("set");
     let began = Instant::now();
     let token = login(&mut r, &dev_text, &serial, "AA-BB-CC-DD-EE-01", called, "10.0.0.2", "").await;
     let elapsed = began.elapsed().as_secs_f64();
     other.rollback().await.expect("rollback");
     assert!(token.as_deref().is_some_and(regex_token));
-    assert!(0.4 < elapsed && elapsed < 0.9, "{elapsed}"); // 500 ms, not the role's 1 s
+    assert!(0.4 < elapsed && elapsed < 5.0, "{elapsed}"); // the function's 500 ms
     let auth_count = case.i64(&format!("SELECT auth_count::bigint FROM device_mac WHERE device_id = '{dev}'")).await;
     assert_eq!(auth_count, Some(1)); // skipped
     let logged = case.i64(&format!("SELECT count(*) FROM radius_auth WHERE device_id = '{dev}'")).await;
