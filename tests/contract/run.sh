@@ -146,6 +146,19 @@ EOF
 python3 "$here/mock_idp.py" --port $IDP_PORT --client-id netportal --client-secret ct-oidc-secret \
   > "$run/idp.log" 2>&1 &
 pids+=($!)
+# One resident in the directory before the portals start: an empty one is unusable to the admin
+# check (rights.rs), which then refuses admin requests for FAILURE_PAUSE after each of its reads,
+# the start's and the poll's every 25 s, until a test has posted someone. On a busy machine the
+# first admin tests met such a pause (2026-12-20). The resident never logs in, so no portal knows
+# them and no offboarding round touches them.
+seed='[{"sub": "ct-seed", "username": "ct-seed", "name": "Seed", "groups": ["residents"], "active": true}]'
+for _ in $(seq 40); do
+  curl -sf -o /dev/null -X POST -H 'Content-Type: application/json' --data "$seed" \
+    "http://127.0.0.1:$IDP_PORT/_test/users" && break
+  sleep 0.25
+done
+curl -sf -o /dev/null "http://127.0.0.1:$IDP_PORT/_test/api-requests" \
+  || { echo "the mock identity provider did not start:" >&2; tail -30 "$run/idp.log" >&2; exit 1; }
 
 start_portal() {   # name port
   local name=$1 port=$2 envfile="$run/env-$1"
@@ -162,9 +175,6 @@ start_portal() {   # name port
 }
 start_portal a $PORT_A
 start_portal b $PORT_B
-# Each portal's first read of the directory found nobody in it (the mock starts empty): admin
-# requests are refused for FAILURE_PAUSE (5 s, rights.rs) after that, the first admin tests too.
-sleep 5.5
 
 metrics_a="http://127.0.0.1:$METRICS_A" metrics_b="http://127.0.0.1:$METRICS_B"
 bin_json=$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$NETPORTAL_BIN")
