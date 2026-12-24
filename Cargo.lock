@@ -1220,7 +1220,7 @@ dependencies = [
  "once_cell",
  "rand 0.10.5",
  "ring",
- "thiserror 2.0.23",
+ "thiserror 2.0.24",
  "tinyvec",
  "tracing",
  "url",
@@ -1689,7 +1689,7 @@ dependencies = [
  "jni-sys",
  "log",
  "simd_cesu8",
- "thiserror 2.0.23",
+ "thiserror 2.0.24",
  "windows-link 0.100.0",
 ]
 
@@ -1922,7 +1922,7 @@ dependencies = [
  "sha2 0.11.3",
  "sqlx",
  "tempfile",
- "thiserror 2.0.23",
+ "thiserror 2.0.24",
  "time",
  "tokio",
  "tracing",
@@ -1947,7 +1947,7 @@ dependencies = [
  "sha2 0.11.3",
  "sqlx",
  "tempfile",
- "thiserror 2.0.23",
+ "thiserror 2.0.24",
  "time",
  "tokio",
  "tracing",
@@ -1967,7 +1967,7 @@ dependencies = [
  "rand 0.10.5",
  "socket2",
  "sqlx",
- "thiserror 2.0.23",
+ "thiserror 2.0.24",
  "tokio",
  "tracing",
  "uuid",
@@ -1990,7 +1990,7 @@ dependencies = [
  "sha2 0.11.3",
  "sqlx",
  "tempfile",
- "thiserror 2.0.23",
+ "thiserror 2.0.24",
  "time",
  "tokio",
  "tracing",
@@ -2012,7 +2012,7 @@ dependencies = [
  "serde_json",
  "sqlx",
  "tempfile",
- "thiserror 2.0.23",
+ "thiserror 2.0.24",
  "time",
  "tokio",
  "tracing",
@@ -2033,7 +2033,7 @@ dependencies = [
  "quick-xml",
  "subtle",
  "tempfile",
- "thiserror 2.0.23",
+ "thiserror 2.0.24",
  "time",
  "tokio",
  "tracing",
@@ -2059,7 +2059,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "sqlx",
- "thiserror 2.0.23",
+ "thiserror 2.0.24",
  "time",
  "tokio",
  "tracing",
@@ -2102,7 +2102,7 @@ dependencies = [
  "sqlx",
  "subtle",
  "tempfile",
- "thiserror 2.0.23",
+ "thiserror 2.0.24",
  "time",
  "tokio",
  "tower",
@@ -2581,7 +2581,7 @@ dependencies = [
  "rustc-hash",
  "rustls",
  "socket2",
- "thiserror 2.0.23",
+ "thiserror 2.0.24",
  "tokio",
  "tracing",
  "web-time",
@@ -2604,7 +2604,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "slab",
- "thiserror 2.0.23",
+ "thiserror 2.0.24",
  "tinyvec",
  "tracing",
  "web-time",
@@ -3360,7 +3360,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "smallvec",
- "thiserror 2.0.23",
+ "thiserror 2.0.24",
  "time",
  "tokio",
  "tokio-stream",
@@ -3404,7 +3404,7 @@ dependencies = [
  "sqlx-postgres",
  "sqlx-sqlite",
  "syn 2.0.119",
- "thiserror 2.0.23",
+ "thiserror 2.0.24",
  "tokio",
  "url",
 ]
@@ -3431,7 +3431,7 @@ dependencies = [
  "sha1 0.11.0",
  "sha2 0.11.3",
  "sqlx-core",
- "thiserror 2.0.23",
+ "thiserror 2.0.24",
  "time",
  "tracing",
  "uuid",
@@ -3467,7 +3467,7 @@ dependencies = [
  "smallvec",
  "sqlx-core",
  "stringprep",
- "thiserror 2.0.23",
+ "thiserror 2.0.24",
  "time",
  "tracing",
  "uuid",
@@ -3493,7 +3493,7 @@ dependencies = [
  "percent-encoding",
  "serde",
  "sqlx-core",
- "thiserror 2.0.23",
+ "thiserror 2.0.24",
  "time",
  "tracing",
  "url",
@@ -3616,11 +3616,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.23"
+version = "2.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9db61b622b9f55b89547fe01fd3aa62b9a706d134861ddb1756ee1ddab6749e2"
+checksum = "c21300cb2a837045128c2d4c73955e9e85128ad08d789c1b41c24ee1b116d8d6"
 dependencies = [
- "thiserror-impl 2.0.23",
+ "thiserror-impl 2.0.24",
 ]
 
 [[package]]
@@ -3636,9 +3636,9 @@ dependencies = [
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.23"
+version = "2.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "647b465dac7ed29b9fc76840e98499e8923b0a8f4c559590c8a5aead4a78422b"
+checksum = "a34eeede7ab47a68da2c8682932c532f95f05d48040854615b1abea0beb3f2a1"
 dependencies = [
  "proc-macro2",
  "quote",
