@@ -10,7 +10,10 @@
 # (accounting interval, seconds; default 300, set by the entrypoint).
 # Built from the repository root (docker build -f radius/Dockerfile .);
 # radius/Dockerfile.dockerignore keeps the context to radius/ (not target/).
-FROM freeradius/freeradius-server:3.2.10@sha256:cc7fd136e7b03e7b332d94297530318e824a4ecfedbce54562cced723e71e812
+
+# The default is for a build by hand and the tests; the deployment passes its own pin.
+ARG FREERADIUS_IMAGE=freeradius/freeradius-server:3.2.10@sha256:cc7fd136e7b03e7b332d94297530318e824a4ecfedbce54562cced723e71e812
+FROM ${FREERADIUS_IMAGE}
 RUN rm -rf /etc/freeradius/mods-enabled/* /etc/freeradius/sites-enabled/*
 COPY radius/mods/ /etc/freeradius/mods-enabled/
 COPY radius/sites/ /etc/freeradius/sites-enabled/
