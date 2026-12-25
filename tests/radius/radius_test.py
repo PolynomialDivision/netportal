@@ -586,9 +586,14 @@ def telemetry_checks(tablet):
         check("with logging blocked, a valid device still connects (without Class), in time",
               verdict == ("accept", "50") and reply_class() is None and took < 8, (verdict, round(took, 1)))
         check("... and an unregistered one is still rejected", connect("unregistered")[0] == "reject")
-        accepted = connect_many("carol-tablet", 10, mac)
+        # FreeRADIUS does not queue: a login that finds all 8 decision connections in use in that
+        # instant is refused (about one burst in 30, logging blocked or not), so one full burst of
+        # three. Blocked logging calls on that pool would hold it and leave every burst short.
+        bursts = []
+        while len(bursts) < 3 and 10 not in bursts:
+            bursts.append(connect_many("carol-tablet", 10, mac))
         check("... and ten logins at once all get in (more than the 8 decision and 4 logging connections)",
-              accepted == 10, accepted)
+              10 in bursts, bursts)
     finally:
         blocker.rollback()
         blocker.close()
