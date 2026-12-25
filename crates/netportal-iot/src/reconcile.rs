@@ -16,7 +16,8 @@
 //!    MACs blocked and kicked once, MACs blocked for devices that are gone unblocked;
 //! 4. OPNsense: alias objects made, their contents brought to the desired addresses
 //!    (`alias_util`, live), rules made/updated/removed and applied, the states of pairs whose
-//!    access went away since the last round killed, stale alias objects removed;
+//!    access went away since the last round killed (a failed kill again every round until it
+//!    succeeds), stale alias objects removed;
 //! 5. housekeeping: stale `iot_sync` rows, old join attempts.
 //!
 //! The "previous" alias contents (for the state kills) are read back from OPNsense on a full
@@ -112,6 +113,11 @@ pub struct Memory {
     pub last_full: Option<Instant>,
     /// the alias contents as the previous round left them (the cheaper rounds' "previous")
     pub alias_contents: Option<BTreeMap<String, BTreeSet<String>>>,
+    /// device addresses whose state kill failed, with the device: killed again every round
+    /// until it succeeds (the aliases no longer show that access ended)
+    pub open_address_kills: BTreeMap<String, Option<Uuid>>,
+    /// the same for pairs (resident address, device address)
+    pub open_pair_kills: BTreeMap<(String, String), Option<Uuid>>,
 }
 
 /// What a round did and found.
@@ -697,10 +703,12 @@ async fn apply_opnsense(
     }
 
     // 4. states of what is no longer allowed: a device address that went away (revoked,
-    //    moved), then every pair whose access ended
+    //    moved), then every pair whose access ended; kills still open included, also when the
+    //    access is back by now (the client reconnects)
     let by_hash: BTreeMap<String, Uuid> = devices.iter().map(|d| (device_hash(d.id), d.id)).collect();
     let by_address: BTreeMap<String, Uuid> = desired.addresses.iter().map(|(id, a)| (a.clone(), *id)).collect();
-    let mut gone: BTreeMap<String, Option<Uuid>> = BTreeMap::new();
+    let mut gone = memory.open_address_kills.clone();
+    let mut open_addresses: BTreeMap<String, Option<Uuid>> = BTreeMap::new();
     for (name, content) in &previous {
         let Some(("dev", hash)) = names.hash_of(name) else {
             continue;
@@ -726,23 +734,26 @@ async fn apply_opnsense(
             Err(e) => {
                 ok = false;
                 tracing::error!(target: LOG, "{e}");
+                open_addresses.insert(addr.clone(), *device);
                 sync.set(db, "opnsense_states", &key, "failed", &e.to_string()).await?;
             }
         }
     }
-    let previous_pairs = names.pairs_of(&previous);
-    let current_pairs = names.pairs_of(&applied);
-    for (src, dst) in previous_pairs.difference(&current_pairs) {
+    let mut ended = memory.open_pair_kills.clone();
+    let mut open_pairs: BTreeMap<(String, String), Option<Uuid>> = BTreeMap::new();
+    for pair in names.pairs_of(&previous).difference(&names.pairs_of(&applied)) {
+        ended.insert(pair.clone(), by_address.get(&pair.1).copied());
+    }
+    for ((src, dst), device) in &ended {
         if gone.contains_key(dst) {
             continue;
         }
-        let device = by_address.get(dst).copied();
         let key = device.map(|id| id.to_string()).unwrap_or_else(|| dst.clone());
         match kill_pair(opn, src, dst).await {
             Ok(n) => {
                 report.states_killed += n;
                 if n > 0 {
-                    registry::audit(db, ACTOR, "iot:states-killed", device).await?;
+                    registry::audit(db, ACTOR, "iot:states-killed", *device).await?;
                     tracing::info!(target: LOG, "OPNsense: {n} state(s) between {src} and {dst} killed");
                 }
                 sync.set(db, "opnsense_states", &key, "applied", &format!("{n} state(s) killed")).await?;
@@ -750,6 +761,7 @@ async fn apply_opnsense(
             Err(e) => {
                 ok = false;
                 tracing::error!(target: LOG, "{e}");
+                open_pairs.insert((src.clone(), dst.clone()), *device);
                 sync.set(db, "opnsense_states", &key, "failed", &e.to_string()).await?;
             }
         }
@@ -781,6 +793,8 @@ async fn apply_opnsense(
     }
     // what the next (cheaper) round takes as "previous": unreadable aliases keep nothing
     memory.alias_contents = Some(applied);
+    memory.open_address_kills = open_addresses;
+    memory.open_pair_kills = open_pairs;
     if read_whole && unreadable.is_empty() {
         memory.last_full = Some(Instant::now());
     }

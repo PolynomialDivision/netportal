@@ -397,6 +397,57 @@ async fn test_backend_failures_fail_rows_not_the_round() {
     assert!(!w.round(&mut memory).await.wrote());
 }
 
+/// A state kill that fails is made again every round until it succeeds, though the alias no
+/// longer holds the address (and, for a revoked device, is gone).
+#[tokio::test]
+async fn test_a_failed_state_kill_is_tried_again() {
+    let admin = need_db!();
+    let mut w = world(&admin).await;
+    let names = Names::new("np_iot");
+    let bob = person_hash("sub-bob");
+    let row = ("opnsense_states".to_string(), w.alice_cc.to_string());
+    let bobs_stream = ("10.0.30.22:50001".to_string(), "10.0.40.11:8009".to_string());
+    let alices_stream = ("10.0.30.21:50002".to_string(), "10.0.40.11:8009".to_string());
+    let mut memory = Memory::default();
+    w.round(&mut memory).await;
+
+    // --- a share taken away: the pair's kill fails twice, one attempt a round
+    w.case.unshare(w.alice_cc, "sub-bob", "sub-alice").await;
+    w.opnsense.with(|s| s.fail_paths.push("firewall/del_state".into()));
+    for _ in 0..2 {
+        let report = w.round(&mut memory).await;
+        assert!(!report.opnsense_ok, "{report:?}");
+        assert_eq!((report.states_killed, report.sync_failed), (0, 1));
+        assert_eq!(w.opnsense.content(&names.to(&bob)), set(&["10.0.40.13"]));
+        assert_eq!(w.opnsense.writes().iter().filter(|r| r.path.contains("/del_state/")).count(), 1);
+        assert_eq!(w.case.sync().await[&row].0, "failed");
+        assert!(w.opnsense.states().contains(&bobs_stream));
+    }
+    w.opnsense.with(|s| s.fail_paths.clear());
+    let report = w.round(&mut memory).await;
+    assert!(report.opnsense_ok, "{report:?}");
+    assert_eq!((report.states_killed, report.sync_failed), (1, 0));
+    assert!(!w.opnsense.states().contains(&bobs_stream));
+    assert_eq!(w.case.sync().await[&row], ("applied".to_string(), "1 state(s) killed".to_string()));
+    assert!(!w.round(&mut memory).await.wrote());
+
+    // --- a revoked device: the kill of its address fails, its alias goes all the same
+    w.case.revoke(w.alice_cc, "sub-alice").await;
+    w.opnsense.with(|s| s.fail_paths.push("firewall/kill_states".into()));
+    let report = w.round(&mut memory).await;
+    assert!(!report.opnsense_ok && report.states_killed == 0, "{report:?}");
+    assert!(!w.opnsense.alias_names().contains(&names.dev(w.alice_cc)));
+    assert_eq!(w.case.sync().await[&row].0, "failed");
+    assert!(w.opnsense.states().contains(&alices_stream));
+    w.opnsense.with(|s| s.fail_paths.clear());
+    let report = w.round(&mut memory).await;
+    assert!(report.opnsense_ok, "{report:?}");
+    assert_eq!((report.states_killed, report.sync_failed), (1, 0));
+    assert!(!w.opnsense.states().contains(&alices_stream));
+    assert_eq!(w.case.sync().await[&row], ("applied".to_string(), "1 state(s) killed".to_string()));
+    assert!(!w.round(&mut memory).await.wrote());
+}
+
 #[tokio::test]
 async fn test_without_backends_rows_stay_pending() {
     let admin = need_db!();
