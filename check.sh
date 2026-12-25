@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Everything a change must pass: formatting, clippy (warnings are errors), all tests, and the
-# supply-chain checks cargo-deny (licenses, bans, advisories, sources: deny.toml) and cargo-audit
-# (RustSec advisories: .cargo/audit.toml) when they are installed
+# Everything a change must pass: formatting, clippy (warnings are errors), all tests, the
+# dashboard scripts' tests (tests/js/) when Node is installed, and the supply-chain checks
+# cargo-deny (licenses, bans, advisories, sources: deny.toml) and cargo-audit (RustSec
+# advisories: .cargo/audit.toml) when they are installed
 # (cargo install --locked cargo-deny cargo-audit).
 #
 #   ./check.sh            the database tests run against $NETPORTAL_TEST_DATABASE_URL, or a
@@ -35,6 +36,17 @@ if [ ! -s "$xsd" ]; then
 fi
 
 cargo test --workspace
+
+# the dashboard scripts, cross-checked against the Rust side: its oracles are built here and
+# named, so that one that does not answer fails the tests instead of skipping the cross-checks
+if command -v node >/dev/null; then
+    cargo build -p netportal-web --example format_oracle -p netportal-telemetry --example js_oracle
+    NETPORTAL_WEB_JS_ORACLE="$PWD/target/debug/examples/format_oracle" \
+        NETPORTAL_JS_ORACLE="$PWD/target/debug/examples/js_oracle" \
+        node --test tests/js/
+else
+    echo "note: node is not installed: the dashboard scripts' tests (tests/js/) are skipped" >&2
+fi
 
 if cargo deny --version >/dev/null 2>&1; then
     cargo deny check

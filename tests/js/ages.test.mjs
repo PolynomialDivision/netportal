@@ -1,6 +1,6 @@
 // The data's ages from a body a 304 keeps (live.js withAges), against the server: its side is the
 // Rust implementation (`cargo run -q -p netportal-telemetry --example js_oracle`, or the binary in
-// NETPORTAL_JS_ORACLE).
+// NETPORTAL_JS_ORACLE, which must answer).
 // The ETag leaves the ages out, so with a frozen unpoller snapshot every poll answers 304 and the
 // page must work out the Wi-Fi data's age itself (from house.wifi_data_at).
 // node --test tests/js/
@@ -24,14 +24,14 @@ const at = (ms) => new Date(ms).toISOString();
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
 let server = null;
+const oracle = process.env.NETPORTAL_JS_ORACLE;
 try {
-  const oracle = process.env.NETPORTAL_JS_ORACLE;
   const out = oracle
     ? execFileSync(oracle, [], { encoding: "utf8" })
     : execFileSync("cargo", ["run", "-q", "-p", "netportal-telemetry", "--example", "js_oracle"], { cwd: root, encoding: "utf8" });
   server = JSON.parse(out);
-} catch {
-  server = null;
+} catch (error) {
+  if (oracle) throw error;
 }
 const skip = !server && "the Rust oracle (cargo) is not available";
 

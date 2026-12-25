@@ -17,9 +17,9 @@ switch-over: `docs/CUTOVER.md`; new OIDC subjects for existing people: `docs/SUB
 ```sh
 cargo build --workspace                   # debug build; the binary is target/debug/netportal
 cargo build --release -p netportal        # target/release/netportal
-./check.sh                                # fmt, clippy -D warnings, all tests, cargo deny, cargo audit
+./check.sh                                # fmt, clippy -D warnings, all tests, the dashboard scripts' tests, cargo deny, cargo audit
 ./check.sh --no-db                        # the same without the database tests
-node --test tests/js/                     # the dashboard scripts (cross-checked against the Rust formatters)
+node --test tests/js/                     # only the dashboard scripts (cross-checked against the Rust formatters)
 tests/contract/run.sh                     # black-box: HTTP, database, Disconnect, CLI
 tests/integration/run.sh                  # the whole Wi-Fi path on local Docker (portal, FreeRADIUS, eapol_test)
 tests/radius/run.sh                       # FreeRADIUS against the registry, without the portal

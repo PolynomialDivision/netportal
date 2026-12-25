@@ -10,7 +10,8 @@ import path from "node:path";
 export const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 
 /** The server's answers for `mode` ("format", "presence", "v2"), or null when the oracle
- *  cannot run (no cargo, a build failure): the cross-checks then skip with SKIP. */
+ *  cannot run (no cargo, a build failure): the cross-checks then skip with SKIP. An oracle
+ *  named by NETPORTAL_WEB_JS_ORACLE must answer: its failure fails the tests. */
 export function askServer(mode, input) {
   const stdin = JSON.stringify(input);
   const oracle = process.env.NETPORTAL_WEB_JS_ORACLE;
@@ -20,7 +21,8 @@ export function askServer(mode, input) {
       : execFileSync("cargo", ["run", "-q", "-p", "netportal-web", "--example", "format_oracle", "--", mode],
         { cwd: root, input: stdin, encoding: "utf8", maxBuffer: 64 << 20 });
     return JSON.parse(out);
-  } catch {
+  } catch (error) {
+    if (oracle) throw error;
     return null;
   }
 }
