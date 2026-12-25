@@ -8,7 +8,7 @@
 #   CT_ARGS="test_letswifi" ...   only these test modules/classes (unittest names, space-separated)
 #   PORTAL_EXTRA_ENV="RUST_LOG=debug" ...   extra KEY=VALUE pairs for both portal instances
 #
-# Started here: PostgreSQL 18 (Docker, 127.0.0.1:25432), the mock OIDC provider and directory
+# Started here: PostgreSQL (Docker, the image of tools/test-db.sh, 127.0.0.1:25432), the mock OIDC provider and directory
 # (tests/integration/mock_provider.py, extended by mock_idp.py; 127.0.0.1:29000) and two portal
 # instances (`NETPORTAL_LISTEN=127.0.0.1:<port> $NETPORTAL_BIN serve`) with a fully controlled
 # environment (env -i):
@@ -27,7 +27,7 @@ set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 root=$(cd "$here/../.." && pwd)
 run="$root/tests/runs/contract"
-PG_IMAGE=${NETPORTAL_TEST_PG_IMAGE:-docker.io/library/postgres:18.6-alpine@sha256:898c60cb390d1085bc97bdd6a1ae968757421df394b071848b52b1c09c89d6a5}
+PG_IMAGE=$("$root/tools/test-db.sh" image)
 PG_NAME=netportal-ct-pg
 PG_PORT=25432 IDP_PORT=29000 PORT_A=28080 PORT_B=28081 METRICS_A=28090 METRICS_B=28091
 PG_PASS=ct-db-password

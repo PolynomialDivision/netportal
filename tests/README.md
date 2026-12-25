@@ -24,6 +24,7 @@ python3 tests/contract/selftest_registry_adapter.py     # the registry adapter a
 
 tests/integration/run.sh                                # builds target/debug/netportal first
 NETPORTAL_BIN=target/release/netportal tests/integration/run.sh
+RUNTIME_IMAGE=debian:trixie-slim tests/integration/run.sh   # the portal's image, built on that base
 KEEP=1 tests/integration/run.sh                         # leave everything running
 
 tests/radius/run.sh                                     # FreeRADIUS + the registry
@@ -33,7 +34,8 @@ node --test tests/js/
 ```
 
 Without `NETPORTAL_BIN`, `contract/run.sh` and `integration/run.sh` run `cargo build -q -p
-netportal` and test `target/debug/netportal`; with it they test that binary as it is. Run the
+netportal` and test `target/debug/netportal`; with it they test that binary as it is. The images
+come from the environment when set (README.md). Run the
 Docker suites one after the other: several checks are timing-based (logins answered in time,
 `/healthz` within its check interval) and fail under parallel load. Their ports and Docker
 networks are separate (contract: 25432, 28080-28091, 29000; integration: 15432, 18080, 18090,
@@ -116,7 +118,7 @@ adapter function against a database migrated by the binary (`tools/test-db.sh`, 
 
 ### Set-up (`contract/run.sh`)
 
-* PostgreSQL 18 (Docker) at `127.0.0.1:25432`, one database per instance.
+* PostgreSQL (Docker) at `127.0.0.1:25432`, one database per instance.
 * The mock IdP `contract/mock_idp.py` at `127.0.0.1:29000`. It imports
   `integration/mock_provider.py` by path and adds a directory separate from the login user,
   snapshot overrides (incomplete, old, unknown schema), failure modes, a request log and claims that can be left out.
@@ -215,14 +217,15 @@ Section numbers refer to the inventory of the Python version (internal); "securi
 
 `integration/run.sh` starts, on the Docker network `netportal-it` (10.199.0.0/24):
 
-* PostgreSQL 18 at 10.199.0.5 (`127.0.0.1:15432`) with the role radius;
+* PostgreSQL at 10.199.0.5 (`127.0.0.1:15432`) with the role radius;
 * the PKI from `netportal pki` and, for the FreeRADIUS traps, certificates from `radius/certs`
   (`radius-test-certs`, built as in `radius/run.sh`: an unregistered device certificate, one
   from a foreign root and device CA with the same names, one the root signed directly;
   `tests/runs/integration/certs.json` names their device ids and serials);
 * the mock OIDC provider and directory (`integration/mock_provider.py`, `127.0.0.1:19000`);
 * the portal: `NETPORTAL_LISTEN=127.0.0.1:18080 $NETPORTAL_BIN serve`, `/metrics` on
-  `127.0.0.1:18090`;
+  `127.0.0.1:18090`; with `RUST_IMAGE` or `RUNTIME_IMAGE` set, `$NETPORTAL_BIN` is
+  `integration/netportal-in-image`: the binary inside the image built from `Dockerfile`;
 * FreeRADIUS at 10.199.0.10, built from `radius/Dockerfile` (the production configuration);
 * the fake access point at 10.199.0.11: stock FreeRADIUS with `integration/fake-nas` as the
   Disconnect receiver (RFC 5176, an independent check of the portal's packets; it signs its

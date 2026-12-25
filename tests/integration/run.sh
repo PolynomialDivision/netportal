@@ -7,6 +7,9 @@
 #
 #   tests/integration/run.sh       builds target/debug/netportal (cargo build -p netportal)
 #   NETPORTAL_BIN=target/release/netportal tests/integration/run.sh   that binary instead (not built)
+#   RUST_IMAGE=... RUNTIME_IMAGE=... tests/integration/run.sh   either one set: the binary inside the
+#                                  portal's image, built from Dockerfile on these bases
+#   FREERADIUS_IMAGE=...           the base image of radius/, and the access point's FreeRADIUS
 #   KEEP=1 ...                     leave everything running
 #
 # Set-up (Docker network netportal-it, 10.199.0.0/24):
@@ -25,16 +28,19 @@ root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 here="$root/tests/integration"
 run="$root/tests/runs/integration"
 NET=netportal-it
-# The PostgreSQL production runs (house-infra stacks/netaccess/stack.yml).
-PG_IMAGE=docker.io/library/postgres:18.6-alpine@sha256:898c60cb390d1085bc97bdd6a1ae968757421df394b071848b52b1c09c89d6a5
-RADIUS_IMAGE=freeradius/freeradius-server:3.2.10@sha256:cc7fd136e7b03e7b332d94297530318e824a4ecfedbce54562cced723e71e812
+PG_IMAGE=$("$root/tools/test-db.sh" image)
+RADIUS_IMAGE=${FREERADIUS_IMAGE:-$(sed -n 's/^ARG FREERADIUS_IMAGE=//p' "$root/radius/Dockerfile")}
 PG_PASS=it-db-password
 RADIUS_DB_PASS=it-radius-db-password
 STATUS_SECRET=it-status-secret
 CARGO_TARGET_DIR_CERTS="$root/target/radius-test-certs"
 
-# The binary under test: target/debug/netportal, built here, unless NETPORTAL_BIN names another.
-if [ -z "${NETPORTAL_BIN:-}" ]; then
+# The binary under test: target/debug/netportal, built here, unless NETPORTAL_BIN names another or
+# the image's base images are given.
+if [ -z "${NETPORTAL_BIN:-}" ] && [ -n "${RUST_IMAGE:-}${RUNTIME_IMAGE:-}" ]; then
+  docker build -q -t netportal:it --build-arg RUST_IMAGE --build-arg RUNTIME_IMAGE "$root" >/dev/null
+  NETPORTAL_BIN="$here/netportal-in-image"
+elif [ -z "${NETPORTAL_BIN:-}" ]; then
   NETPORTAL_BIN="$root/target/debug/netportal"
   (cd "$root" && cargo build -q -p netportal) || { echo "cargo build -p netportal failed" >&2; exit 1; }
 fi
@@ -107,7 +113,7 @@ radius_env=(-e RADIUS_DB_HOST=10.199.0.5 -e RADIUS_DB_NAME=netportal -e RADIUS_D
   -e NETPORTAL_ACCT_INTERIM_S=120
   -v "$here/clients.conf:/etc/freeradius/clients.conf:ro" -v "$run/pki:/etc/netportal:ro"
   -v "$run/pki/radius-server.key:/etc/netportal-secrets/radius-server.key:ro")
-docker build -q -t netportal-radius:it -f "$root/radius/Dockerfile" "$root" >/dev/null
+docker build -q -t netportal-radius:it --build-arg FREERADIUS_IMAGE -f "$root/radius/Dockerfile" "$root" >/dev/null
 docker run -d --name netportal-it-radius --network "$NET" --ip 10.199.0.10 "${radius_env[@]}" netportal-radius:it >/dev/null
 docker run -d --name netportal-it-nas --network "$NET" --ip 10.199.0.11 \
   -v "$here/fake-nas-clients.conf:/etc/freeradius/clients.conf:ro" \

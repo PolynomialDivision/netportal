@@ -7,6 +7,7 @@
 #   tests/radius/run.sh            everything; exit code 0 when every check passed
 #   KEEP=1 tests/radius/run.sh     leave PostgreSQL, FreeRADIUS and the access point running
 #   RT_RADIUS_IMAGE=img tests/radius/run.sh   test that FreeRADIUS image instead of radius/
+#   FREERADIUS_IMAGE=img tests/radius/run.sh  build radius/ on that base image (the Dockerfile's ARG)
 #   MIGRATE=psql tests/radius/run.sh   migrate with psql (migrations in order, then
 #                                       sql/radius_grants.sql) instead of `netportal init-db`
 #
@@ -31,7 +32,7 @@ root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 mine="$root/tests/radius"
 run="$root/tests/runs/radius"
 NET=netportal-rt
-PG_IMAGE=${NETPORTAL_TEST_PG_IMAGE:-docker.io/library/postgres:18.6-alpine@sha256:898c60cb390d1085bc97bdd6a1ae968757421df394b071848b52b1c09c89d6a5}
+PG_IMAGE=$("$root/tools/test-db.sh" image)
 PG=netportal-rt-pg RADIUS=netportal-rt-radius AP=netportal-rt-ap
 PG_PORT=17432
 PG_PASS=rt-db-password RADIUS_DB_PASS=rt-radius-db-password STATUS_SECRET=rt-status-secret
@@ -115,7 +116,7 @@ docker build -q -t netportal-it-client "$root/tests/integration/client" >/dev/nu
 # RT_RADIUS_IMAGE=<image>: test that image instead (e.g. a configuration with a guard removed, to
 # see the checks catch it; tests/README.md)
 radius_image=${RT_RADIUS_IMAGE:-netportal-radius:rust-rt}
-[ -n "${RT_RADIUS_IMAGE:-}" ] || docker build -q -t "$radius_image" -f "$root/radius/Dockerfile" "$root" >/dev/null
+[ -n "${RT_RADIUS_IMAGE:-}" ] || docker build -q -t "$radius_image" --build-arg FREERADIUS_IMAGE -f "$root/radius/Dockerfile" "$root" >/dev/null
 # RADIUS_IOT_SSID is left unset on purpose: the IoT checks (radius_test.py iot_checks) use the
 # entrypoint's default, Tannhof-IoT.
 docker run -d --name "$RADIUS" --network "$NET" --ip 10.198.0.10 \

@@ -4,13 +4,19 @@
 #   eval "$(tools/test-db.sh)"        start one; exports NETPORTAL_TEST_DATABASE_URL and
 #                                     NETPORTAL_TEST_DB_CONTAINER
 #   tools/test-db.sh stop [NAME]      remove it (default: $NETPORTAL_TEST_DB_CONTAINER)
+#   tools/test-db.sh image            the image it starts, for the suites with a server of their own
 #
 # The URL is a superuser's (as in production, where the netportal user owns the database); the
 # tests create a database per test and the role radius themselves. NETPORTAL_TEST_PG_IMAGE
-# overrides the image (default: the one production and the Python tests run).
+# overrides the image (the default is house-infra's pin, stacks/netaccess/stack.yml).
 set -euo pipefail
 
-IMAGE="${NETPORTAL_TEST_PG_IMAGE:-docker.io/library/postgres:18.6-alpine@sha256:898c60cb390d1085bc97bdd6a1ae968757421df394b071848b52b1c09c89d6a5}"
+IMAGE="${NETPORTAL_TEST_PG_IMAGE:-docker.io/library/postgres:19.0-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8}"
+
+if [ "${1:-}" = "image" ]; then
+    echo "$IMAGE"
+    exit 0
+fi
 
 if [ "${1:-}" = "stop" ]; then
     name="${2:-${NETPORTAL_TEST_DB_CONTAINER:-}}"

@@ -42,8 +42,11 @@ tools/test-db.sh stop                     # remove the container
 ```
 
 Without `NETPORTAL_TEST_DATABASE_URL` the database tests pass with a "skipped" message (visible
-with `-- --nocapture`). The image is the one production runs (`NETPORTAL_TEST_PG_IMAGE`
-overrides it). Every crate builds and tests on its own: `cargo test -p <crate>`.
+with `-- --nocapture`). Every crate builds and tests on its own: `cargo test -p <crate>`.
+
+The suites take their images from the environment when these are set: `NETPORTAL_TEST_PG_IMAGE`
+(PostgreSQL, everywhere), `FREERADIUS_IMAGE` (the base of `radius/`), and `RUST_IMAGE` and
+`RUNTIME_IMAGE` (`tests/integration/run.sh` then builds the portal's image on them and tests that).
 
 The images (from the repository root; house-infra builds them from a git context):
 `docker build -t netportal .` (portal, offboarding, collector, one-shots) and

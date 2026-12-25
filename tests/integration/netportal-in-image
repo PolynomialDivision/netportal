@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# The netportal binary of the image netportal:it (run.sh builds it when RUST_IMAGE or RUNTIME_IMAGE
+# is set), as run.sh and e2e.py call a binary on the host: on the host's network, as this user, with
+# the caller's NETPORTAL_* variables and the run directory; the root filesystem read-only, as deployed.
+set -euo pipefail
+run=$(cd "$(dirname "${BASH_SOURCE[0]}")/../runs/integration" && pwd)
+vars=()
+for name in $(compgen -e NETPORTAL_); do vars+=(-e "$name"); done
+exec docker run --rm --network host --user "$(id -u):$(id -g)" --read-only --tmpfs /tmp \
+  -v "$run:$run" "${vars[@]}" netportal:it "$@"
