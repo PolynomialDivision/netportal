@@ -2651,6 +2651,7 @@ mod other_pages {
         let mut b = base("de", Some(ADMIN_SUB), "/x");
         let page = render("message.html", &b, json!({"message": "Fehler <1> & 'zwei'"}));
         assert!(page.contains("<p>Fehler &lt;1&gt; &amp; &#39;zwei&#39;</p>"));
+        assert!(page.contains(r#"<nav class="session" aria-label="Konto">"#));
         assert!(page.contains(r#"<form method="post" action="/logout" class="inline">"#));
         assert!(page.contains(r#"<nav class="main-nav""#) && page.contains(r#"href="/admin"><svg"#), "the admin tab");
         assert!(page.contains(r#"<a href="/">"#));

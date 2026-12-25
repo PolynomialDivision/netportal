@@ -70,7 +70,7 @@
 <nav class="h-bar" aria-label="{{ t.house_nav }}"><a href="{{ settings.home }}">⌂ {{ settings.display_name }}</a><span>{{ t.title }}</span></nav>
 {% if user %}
 <header class="top">
-  <nav class="session" aria-label="Account">
+  <nav class="session" aria-label="{{ t.account_nav }}">
     <span class="who">{{ user.name }}</span>
     <form method="post" action="/logout" class="inline">
       <input type="hidden" name="csrf" value="{{ csrf }}">
