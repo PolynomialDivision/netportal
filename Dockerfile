@@ -18,7 +18,8 @@
 # Debian's slim base. Time zones are bundled in the binary (jiff).
 
 # The base images of the build and the run stage, of the same Debian release (glibc and libssl
-# ABI). The defaults are for a build by hand and the tests; the deployment passes its own pins.
+# ABI). The defaults only serve a build or a test run by hand: the deployment passes its own pins, to
+# this build and to the suites.
 ARG RUST_IMAGE=rust:1.97.1-trixie@sha256:b1b3c9c0d921d7fa0a6d1f9ec7e4eab87f8c8ec97644c3d791450f131dec813f
 ARG RUNTIME_IMAGE=debian:trixie-slim@sha256:f6b08b09a05725f9431502d3b5714f5c4576e82c1a84fa1debe0c24a7e0c3ec4
 
