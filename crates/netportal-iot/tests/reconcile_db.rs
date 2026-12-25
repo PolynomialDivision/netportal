@@ -21,6 +21,7 @@ use uuid::Uuid;
 
 const ALICE_PHONE: &str = "bb:00:00:00:00:01";
 const BOB_LAPTOP: &str = "bb:00:00:00:00:02";
+const BOB_PHONE: &str = "bb:00:00:00:00:03";
 const CHROMECAST: &str = "aa:00:00:00:00:a1";
 const PRINTER: &str = "aa:00:00:00:00:a2";
 const SPEAKER: &str = "aa:00:00:00:00:b1";
@@ -446,6 +447,82 @@ async fn test_a_failed_state_kill_is_tried_again() {
     assert!(!w.opnsense.states().contains(&alices_stream));
     assert_eq!(w.case.sync().await[&row], ("applied".to_string(), "1 state(s) killed".to_string()));
     assert!(!w.round(&mut memory).await.wrote());
+}
+
+/// The controller restarts (a fresh `Memory`) with a kill still open: the failed row is enough to
+/// cut the device's states, revoked or not, as soon as its address is known and the kill succeeds.
+#[tokio::test]
+async fn test_a_failed_state_kill_survives_a_restart() {
+    let admin = need_db!();
+    let mut w = world(&admin).await;
+    let row = ("opnsense_states".to_string(), w.alice_cc.to_string());
+    let to_chromecast =
+        |w: &World| w.opnsense.states().iter().filter(|(_, dst)| dst.starts_with("10.0.40.11:")).count();
+    w.round(&mut Memory::default()).await;
+
+    // --- a share taken away, no kill succeeds: failed, also in the first round after the restart
+    w.case.unshare(w.alice_cc, "sub-bob", "sub-alice").await;
+    w.opnsense.with(|s| s.fail_paths = vec!["firewall/del_state".into(), "firewall/kill_states".into()]);
+    for _ in 0..2 {
+        let report = w.round(&mut Memory::default()).await;
+        assert!(!report.opnsense_ok, "{report:?}");
+        assert_eq!((report.states_killed, w.case.sync().await[&row].0.as_str()), (0, "failed"));
+    }
+    w.opnsense.with(|s| s.fail_paths.clear());
+    let mut memory = Memory::default();
+    let report = w.round(&mut memory).await;
+    assert!(report.opnsense_ok, "{report:?}");
+    assert_eq!((report.states_killed, report.sync_failed), (2, 0), "every state of the device, not only bob's");
+    assert_eq!(to_chromecast(&w), 0);
+    assert_eq!(w.opnsense.states().len(), 1, "the printer's stream stays");
+    assert_eq!(w.case.sync().await[&row], ("applied".to_string(), "2 state(s) killed".to_string()));
+    assert!(!w.round(&mut memory).await.wrote());
+
+    // --- a revoked device: its alias is gone, its lease is not
+    w.opnsense.with(|s| s.state("10.0.30.21:50004", "10.0.40.11:8009"));
+    w.case.revoke(w.alice_cc, "sub-alice").await;
+    w.opnsense.with(|s| s.fail_paths.push("firewall/kill_states".into()));
+    assert!(!w.round(&mut memory).await.opnsense_ok);
+    assert_eq!(w.case.sync().await[&row].0, "failed");
+    w.opnsense.with(|s| s.fail_paths.clear());
+    // no address known: nothing is guessed, the row stays failed
+    w.opnsense.with(|s| s.leases.retain(|l| l["hwaddr"] != json!(CHROMECAST)));
+    let mut memory = Memory::default();
+    let report = w.round(&mut memory).await;
+    assert_eq!((report.states_killed, to_chromecast(&w)), (0, 1), "{report:?}");
+    assert_eq!(w.case.sync().await[&row].0, "failed");
+    w.opnsense.with(|s| s.lease(CHROMECAST, "10.0.40.11", json!(4000000000u64)));
+    let report = w.round(&mut memory).await;
+    assert_eq!((report.states_killed, to_chromecast(&w)), (1, 0), "{report:?}");
+    assert_eq!(w.case.sync().await[&row], ("applied".to_string(), "1 state(s) killed".to_string()));
+    assert!(!w.round(&mut memory).await.wrote());
+}
+
+/// Two pairs of one device end, one kill fails: the row says so, whatever the other did.
+#[tokio::test]
+async fn test_a_failed_state_kill_is_not_covered_by_another_of_the_device() {
+    let admin = need_db!();
+    let mut w = world(&admin).await;
+    let row = ("opnsense_states".to_string(), w.alice_cc.to_string());
+    w.case.resident_device("sub-bob", BOB_PHONE).await;
+    w.opnsense.with(|s| {
+        s.lease(BOB_PHONE, "10.0.30.23", json!(4000000000u64));
+        s.state("10.0.30.23:50005", "10.0.40.11:8009");
+    });
+    let mut memory = Memory::default();
+    w.round(&mut memory).await;
+    w.case.unshare(w.alice_cc, "sub-bob", "sub-alice").await;
+    w.opnsense.with(|s| {
+        let laptops = s.states.iter().find(|x| x["src_addr"] == json!("10.0.30.22:50001")).expect("state");
+        s.fail_paths.push(format!("del_state/{}", laptops["id"].as_str().expect("id")));
+    });
+    let report = w.round(&mut memory).await;
+    assert_eq!((report.states_killed, report.sync_failed), (1, 1), "{report:?}");
+    assert_eq!(w.case.sync().await[&row].0, "failed");
+    w.opnsense.with(|s| s.fail_paths.clear());
+    let report = w.round(&mut memory).await;
+    assert_eq!((report.states_killed, report.sync_failed), (1, 0), "{report:?}");
+    assert_eq!(w.case.sync().await[&row].0, "applied");
 }
 
 #[tokio::test]

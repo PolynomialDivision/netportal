@@ -17,7 +17,7 @@
 //! 4. OPNsense: alias objects made, their contents brought to the desired addresses
 //!    (`alias_util`, live), rules made/updated/removed and applied, the states of pairs whose
 //!    access went away since the last round killed (a failed kill again every round until it
-//!    succeeds), stale alias objects removed;
+//!    succeeds, also after a restart: `reopen_failed_kills`), stale alias objects removed;
 //! 5. housekeeping: stale `iot_sync` rows, old join attempts.
 //!
 //! The "previous" alias contents (for the state kills) are read back from OPNsense on a full
@@ -25,6 +25,7 @@
 //! round's result ([`Memory`]).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::Ipv4Addr;
 use std::time::Instant;
 
 use netportal_core::Db;
@@ -499,6 +500,35 @@ async fn kill_address(opn: &OpnsenseClient, address: &str) -> Result<usize, Opns
     Ok(n)
 }
 
+/// The key of a state kill's `opnsense_states` row: the device, or the address of none.
+fn states_key(device: Option<Uuid>, address: &str) -> String {
+    device.map(|id| id.to_string()).unwrap_or_else(|| address.to_string())
+}
+
+/// Failed state kills the memory does not know (a restart forgot them) but their rows do: open
+/// again, as kills of every state of the device's address, which is broader than a pair's and
+/// harmless (the client reconnects). Revoked devices too, while they have a lease. A device whose
+/// address is not known keeps its failed row, for a round that knows it.
+fn reopen_failed_kills(memory: &mut Memory, sync: &Sync, inputs: &desired::Inputs<'_>, iot_cidr: &Cidr) {
+    let mut known: BTreeSet<String> = memory.open_address_kills.iter().map(|(a, d)| states_key(*d, a)).collect();
+    known.extend(memory.open_pair_kills.iter().map(|((_, dst), d)| states_key(*d, dst)));
+    let macs = inputs.devices.iter().filter_map(|d| d.mac.as_deref());
+    let (addresses, _) = desired::resolve(macs, iot_cidr, inputs.leases, inputs.sessions, inputs.now);
+    for ((target, key), (status, _)) in &sync.existing {
+        if target != "opnsense_states" || status != "failed" || known.contains(key) {
+            continue;
+        }
+        let device = inputs.devices.iter().find(|d| d.id.to_string() == *key);
+        let address = match device {
+            Some(d) => d.mac.as_ref().and_then(|mac| addresses.get(mac).cloned()),
+            None => key.parse::<Ipv4Addr>().ok().map(|a| a.to_string()),
+        };
+        if let Some(address) = address {
+            memory.open_address_kills.insert(address, device.map(|d| d.id));
+        }
+    }
+}
+
 async fn fail_opnsense(db: &mut Db, desired: &Desired, sync: &mut Sync, detail: &str) -> Result<(), IotError> {
     for name in desired.aliases.keys() {
         sync.set(db, "opnsense_alias", name, "failed", detail).await?;
@@ -709,6 +739,8 @@ async fn apply_opnsense(
     let by_address: BTreeMap<String, Uuid> = desired.addresses.iter().map(|(id, a)| (a.clone(), *id)).collect();
     let mut gone = memory.open_address_kills.clone();
     let mut open_addresses: BTreeMap<String, Option<Uuid>> = BTreeMap::new();
+    // the rows of kills that failed in this round: another kill of the device does not cover them
+    let mut failed_rows: BTreeSet<String> = BTreeSet::new();
     for (name, content) in &previous {
         let Some(("dev", hash)) = names.hash_of(name) else {
             continue;
@@ -721,21 +753,24 @@ async fn apply_opnsense(
         }
     }
     for (addr, device) in &gone {
-        let key = device.map(|id| id.to_string()).unwrap_or_else(|| addr.clone());
+        let key = states_key(*device, addr);
         match kill_address(opn, addr).await {
             Ok(n) => {
                 report.states_killed += n;
                 if n > 0 {
                     registry::audit(db, ACTOR, "iot:states-killed", *device).await?;
                 }
-                tracing::info!(target: LOG, "OPNsense: {n} state(s) of {addr} killed (device gone)");
-                sync.set(db, "opnsense_states", &key, "applied", &format!("{n} state(s) killed")).await?;
+                tracing::info!(target: LOG, "OPNsense: {n} state(s) of {addr} killed");
+                if !failed_rows.contains(&key) {
+                    sync.set(db, "opnsense_states", &key, "applied", &format!("{n} state(s) killed")).await?;
+                }
             }
             Err(e) => {
                 ok = false;
                 tracing::error!(target: LOG, "{e}");
                 open_addresses.insert(addr.clone(), *device);
                 sync.set(db, "opnsense_states", &key, "failed", &e.to_string()).await?;
+                failed_rows.insert(key);
             }
         }
     }
@@ -748,7 +783,7 @@ async fn apply_opnsense(
         if gone.contains_key(dst) {
             continue;
         }
-        let key = device.map(|id| id.to_string()).unwrap_or_else(|| dst.clone());
+        let key = states_key(*device, dst);
         match kill_pair(opn, src, dst).await {
             Ok(n) => {
                 report.states_killed += n;
@@ -756,13 +791,16 @@ async fn apply_opnsense(
                     registry::audit(db, ACTOR, "iot:states-killed", *device).await?;
                     tracing::info!(target: LOG, "OPNsense: {n} state(s) between {src} and {dst} killed");
                 }
-                sync.set(db, "opnsense_states", &key, "applied", &format!("{n} state(s) killed")).await?;
+                if !failed_rows.contains(&key) {
+                    sync.set(db, "opnsense_states", &key, "applied", &format!("{n} state(s) killed")).await?;
+                }
             }
             Err(e) => {
                 ok = false;
                 tracing::error!(target: LOG, "{e}");
                 open_pairs.insert((src.clone(), dst.clone()), *device);
                 sync.set(db, "opnsense_states", &key, "failed", &e.to_string()).await?;
+                failed_rows.insert(key);
             }
         }
     }
@@ -874,21 +912,24 @@ pub async fn reconcile(
             opnsense_down = Some(e.to_string());
         }
     }
+    let inputs = desired::Inputs {
+        devices: &devices,
+        access: &access,
+        resident_macs: &resident_macs,
+        leases: &leases,
+        sessions: &sessions,
+        now: time::OffsetDateTime::now_utc().unix_timestamp(),
+    };
+    let iot_cidr = Cidr::parse(&settings.iot_cidr)
+        .ok_or_else(|| IotError::Config(format!("NETPORTAL_IOT_CIDR {:?}", settings.iot_cidr)))?;
+    reopen_failed_kills(memory, &sync, &inputs, &iot_cidr);
     let desired = desired::compute(
-        &desired::Inputs {
-            devices: &devices,
-            access: &access,
-            resident_macs: &resident_macs,
-            leases: &leases,
-            sessions: &sessions,
-            now: time::OffsetDateTime::now_utc().unix_timestamp(),
-        },
+        &inputs,
         &desired::Settings {
             prefix: settings.prefix.clone(),
             residents_cidr: Cidr::parse(&settings.residents_cidr)
                 .ok_or_else(|| IotError::Config(format!("NETPORTAL_RESIDENTS_CIDR {:?}", settings.residents_cidr)))?,
-            iot_cidr: Cidr::parse(&settings.iot_cidr)
-                .ok_or_else(|| IotError::Config(format!("NETPORTAL_IOT_CIDR {:?}", settings.iot_cidr)))?,
+            iot_cidr,
             residents_iface,
             iot_iface,
             reverse_rules: settings.reverse_rules,
