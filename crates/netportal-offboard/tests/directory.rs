@@ -1,16 +1,19 @@
 //! The snapshot client against an in-process fake house directory: the request, the transport
 //! rules and the contract's rules end to end. A failed read must never yield a directory (the
-//! body rules one by one: `directory.rs`'s unit tests).
+//! body rules one by one: `directory.rs`'s unit tests). The contract's shared test vectors
+//! (`fixtures/directory-contract/`) are read as every consumer must read them.
 
 mod common;
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use common::{FakeDirectory, TOKEN, now_plus, person};
-use netportal_offboard::directory::{DirectoryClient, DirectoryError, MAX_BYTES};
+use netportal_offboard::directory::{Directory, DirectoryClient, DirectoryError, MAX_BYTES};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 
 fn now() -> OffsetDateTime {
     OffsetDateTime::now_utc()
@@ -110,4 +113,28 @@ async fn test_unreachable_or_slow_fails_the_read() {
     dir.with(|s| s.delay = Some(Duration::from_secs(3)));
     let e = dir.client_with(TOKEN, Duration::from_millis(300)).read(now()).await.expect_err("error");
     assert!(matches!(e, DirectoryError::Http(_)), "{e}");
+}
+
+#[test]
+fn test_the_contracts_shared_vectors() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/directory-contract");
+    let clock = OffsetDateTime::parse("2026-12-06T12:01:00Z", &Rfc3339).expect("clock");
+    let parse = |name: &str| {
+        let body = std::fs::read(dir.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+        Directory::parse(&body, clock, Duration::from_secs(300))
+    };
+    // accepted: both views of one snapshot, which read the same here
+    let full = parse("full.json").expect("full.json");
+    assert_eq!(full, parse("minimal.json").expect("minimal.json"));
+    assert_eq!(full.people().map(|p| p.active).collect::<Vec<_>>(), [true, false, true, true]);
+    // refused, each for its reason
+    assert!(matches!(parse("stale.json"), Err(DirectoryError::Stale { .. })));
+    assert!(matches!(parse("unknown-schema.json"), Err(DirectoryError::Schema(_))));
+    assert!(matches!(parse("incomplete.json"), Err(DirectoryError::Incomplete)));
+    assert!(matches!(parse("empty-people.json"), Err(DirectoryError::Empty)));
+    assert!(matches!(parse("from-the-future.json"), Err(DirectoryError::Format(_))));
+    assert!(matches!(parse("duplicate-id.json"), Err(DirectoryError::Duplicate { .. })));
+    // a vector added to the copy needs its line above
+    let files = std::fs::read_dir(&dir).expect("fixtures").filter_map(Result::ok);
+    assert_eq!(files.filter(|f| f.path().extension().is_some_and(|x| x == "json")).count(), 8);
 }
