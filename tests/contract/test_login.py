@@ -300,9 +300,10 @@ class RegistryRightsTests(ContractCase):
         self.assertPage(b.get("/admin"), 403)
         self.assertFalse(A.reg.person(p.sub)["admin"])
         self.assertToLogin(b.get("/"))
-        # the registry and the directory: admin
-        b = A.browser().logged_in(p)
+        # the registry and the directory: admin (the directory before the login: a snapshot the
+        # portal's own poll reads between the two would be from after the login and say no for 30 s)
         idp_directory(override={p.sub: p.json(groups=["residents", "it-admins"])})
+        b = A.browser().logged_in(p)
         A.reg.set_admin(p.sub, True)
         self.assertPage(b.get("/admin"), 200)
         self.assertEqual(b.get("/api/admin/devices").status_code, 200)
@@ -316,8 +317,11 @@ class RegistryRightsTests(ContractCase):
         for path, json_api in (("/admin", False), ("/api/admin/devices", True)):
             with self.subTest(path=path):
                 p = admin_person("gone")
-                b, other = A.browser().logged_in(p), A.browser().logged_in(p)
+                # the directory before the logins: a snapshot the portal's own poll reads between
+                # the two would name the person as an admin, and confirm the right for 30 s
                 idp_directory(override={p.sub: p.json(groups=["residents"])})
+                b, other = A.browser().logged_in(p), A.browser().logged_in(p)
+                self.assertTrue(A.reg.person(p.sub)["admin"])
                 r = b.get(path)
                 if json_api:
                     self.assertJsonError(r, 403, "forbidden")
