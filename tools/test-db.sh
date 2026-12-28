@@ -32,7 +32,9 @@ fi
 
 password="test-$(od -An -tx1 -N8 /dev/urandom | tr -d ' \n')"
 name="netportal-rust-test-pg-$(od -An -tx1 -N4 /dev/urandom | tr -d ' \n')"
-docker run -d --rm --name "$name" -p 127.0.0.1::5432 \
+# in memory: on a busy disk (image builds beside the tests) connecting took longer than the 10 s
+# the services allow, and tests failed
+docker run -d --rm --name "$name" -p 127.0.0.1::5432 --tmpfs /var/lib/postgresql:size=6g \
     -e POSTGRES_USER=netportal -e POSTGRES_PASSWORD="$password" -e POSTGRES_DB=netportal \
     "$IMAGE" >/dev/null
 port="$(docker port "$name" 5432/tcp | head -n1 | sed 's/.*://')"
